@@ -401,7 +401,11 @@ def extract(ctx) -> int:
                 log("[linux_hook] ⚠ systemctl --user set-environment 失败，改用直接注入")
                 use_systemd = False
 
-        extra = None if use_systemd else {"LD_PRELOAD": str(so), _LOG_ENV: str(log_path)}
+        # Without a desktop launcher (no dde-am), _launch_wechat() starts the
+        # binary directly from this process, so LD_PRELOAD set only in the
+        # systemd user environment never reaches it. Pass it via extra_env then.
+        has_launcher = bool(shutil.which("dde-am"))
+        extra = None if (use_systemd and has_launcher) else {"LD_PRELOAD": str(so), _LOG_ENV: str(log_path)}
         _ATTEMPTED = True
         _launch_wechat(binary, log, extra_env=extra)
 
