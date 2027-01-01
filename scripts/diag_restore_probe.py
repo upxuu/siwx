@@ -41,6 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from siwx import keystore  # noqa: E402
+from siwx import paths as _paths  # noqa: E402
 from siwx.discover import find_wechat_data_dirs  # noqa: E402
 from siwx.sqlcipher import (collect_db_files, decrypt_database,  # noqa: E402
                             encrypt_database, verify_enc_key)
@@ -461,7 +462,7 @@ def verify(msg_pristine, session_pristine, msg_restored_plain,
 
 
 def cmd_simulate(args):
-    work = Path(args.work)
+    work = Path(args.work) if args.work else (_paths.data_dir() / "restore_probe")
     if args.clean and work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)

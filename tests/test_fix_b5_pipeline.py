@@ -573,6 +573,8 @@ class TestStatsSignatureContact(IsolatedRootCase):
 
 
 # ── P3-13 解码缓存字节预算 ─────────────────────────────────────
+# 解码缓存的状态与预算属于 siwx.chat_store（api_chat 上的同名只是导入别名，
+# 对标量赋值/打补丁必须落在 chat_store 上）。
 
 def _row(text: str):
     return (1_700_000_000, 1, 1, 1, 0, 1, text, b"", {})
@@ -580,59 +582,59 @@ def _row(text: str):
 
 class TestDecodedCacheBudget(IsolatedRootCase):
     def tearDown(self):
-        from siwx import api_chat
-        with api_chat._DECODED_CACHE_LOCK:
-            api_chat._DECODED_CACHE.clear()
-            api_chat._DECODED_CACHE_SIZES.clear()
-            api_chat._DECODED_CACHE_BYTES = 0
+        from siwx import chat_store
+        with chat_store._DECODED_CACHE_LOCK:
+            chat_store._DECODED_CACHE.clear()
+            chat_store._DECODED_CACHE_SIZES.clear()
+            chat_store._DECODED_CACHE_BYTES = 0
         super().tearDown()
 
     def _reset(self):
-        from siwx import api_chat
-        with api_chat._DECODED_CACHE_LOCK:
-            api_chat._DECODED_CACHE.clear()
-            api_chat._DECODED_CACHE_SIZES.clear()
-            api_chat._DECODED_CACHE_BYTES = 0
+        from siwx import chat_store
+        with chat_store._DECODED_CACHE_LOCK:
+            chat_store._DECODED_CACHE.clear()
+            chat_store._DECODED_CACHE_SIZES.clear()
+            chat_store._DECODED_CACHE_BYTES = 0
 
     def test_estimate_scales_with_text(self):
-        from siwx import api_chat
-        small = api_chat._estimate_rows_bytes([_row("a" * 10)])
-        big = api_chat._estimate_rows_bytes([_row("a" * 5000)])
+        from siwx import chat_store
+        small = chat_store._estimate_rows_bytes([_row("a" * 10)])
+        big = chat_store._estimate_rows_bytes([_row("a" * 5000)])
         self.assertGreater(big, small)
         self.assertGreaterEqual(small, 1)
 
     def test_budget_evicts_lru_and_counter_stays_non_negative(self):
-        from siwx import api_chat
+        from siwx import chat_store
         rows_a = [_row("a" * 300)]
         rows_b = [_row("b" * 300)]
-        one = api_chat._estimate_rows_bytes(rows_a)
+        one = chat_store._estimate_rows_bytes(rows_a)
         budget = one + 10
-        with mock.patch.object(api_chat, "_DECODED_CACHE_MAX_BYTES", budget):
-            api_chat._decoded_cache_put(("shard_a",), rows_a)
-            self.assertIn(("shard_a",), api_chat._DECODED_CACHE)
-            api_chat._decoded_cache_put(("shard_b",), rows_b)
-        self.assertNotIn(("shard_a",), api_chat._DECODED_CACHE,
+        with mock.patch.object(chat_store, "_DECODED_CACHE_MAX_BYTES", budget):
+            chat_store._decoded_cache_put(("shard_a",), rows_a)
+            self.assertIn(("shard_a",), chat_store._DECODED_CACHE)
+            chat_store._decoded_cache_put(("shard_b",), rows_b)
+        self.assertNotIn(("shard_a",), chat_store._DECODED_CACHE,
                          "超预算必须按 LRU 淘汰旧分片")
-        self.assertIn(("shard_b",), api_chat._DECODED_CACHE)
-        self.assertGreaterEqual(api_chat._DECODED_CACHE_BYTES, 0)
-        self.assertLessEqual(api_chat._DECODED_CACHE_BYTES, budget)
+        self.assertIn(("shard_b",), chat_store._DECODED_CACHE)
+        self.assertGreaterEqual(chat_store._DECODED_CACHE_BYTES, 0)
+        self.assertLessEqual(chat_store._DECODED_CACHE_BYTES, budget)
 
     def test_single_oversize_shard_is_not_kept(self):
-        from siwx import api_chat
-        with mock.patch.object(api_chat, "_DECODED_CACHE_MAX_BYTES", 100):
-            api_chat._decoded_cache_put(("huge",), [_row("x" * 5000)])
-        self.assertEqual(api_chat._DECODED_CACHE_BYTES, 0)
-        self.assertNotIn(("huge",), api_chat._DECODED_CACHE)
+        from siwx import chat_store
+        with mock.patch.object(chat_store, "_DECODED_CACHE_MAX_BYTES", 100):
+            chat_store._decoded_cache_put(("huge",), [_row("x" * 5000)])
+        self.assertEqual(chat_store._DECODED_CACHE_BYTES, 0)
+        self.assertNotIn(("huge",), chat_store._DECODED_CACHE)
 
     def test_same_sig_replace_does_not_double_count(self):
-        from siwx import api_chat
+        from siwx import chat_store
         rows = [_row("a" * 100)]
-        api_chat._decoded_cache_put(("same",), rows)
-        first = api_chat._DECODED_CACHE_BYTES
-        api_chat._decoded_cache_put(("same",), rows)
-        self.assertEqual(api_chat._DECODED_CACHE_BYTES, first,
+        chat_store._decoded_cache_put(("same",), rows)
+        first = chat_store._DECODED_CACHE_BYTES
+        chat_store._decoded_cache_put(("same",), rows)
+        self.assertEqual(chat_store._DECODED_CACHE_BYTES, first,
                          "同签名替换必须先扣旧占用，不能重复累加")
-        self.assertEqual(len(api_chat._DECODED_CACHE_SIZES), 1)
+        self.assertEqual(len(chat_store._DECODED_CACHE_SIZES), 1)
 
 
 # ── P3-20 账号名 "." / ".." ────────────────────────────────────

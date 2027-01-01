@@ -1,15 +1,15 @@
 /* MCP 配置页 —— 单栏卡片布局。
    左侧曾挂过一个不可点击的会话列表（纯摆设），已移除。 */
-@import url('./shared.css');
+/* shared.css 由 app.js ensureCss 注入 */
 .mcp-wrap {
   max-width: 980px; margin: 0 auto;
   display: flex; flex-direction: column; gap: 16px;
 }
 .mcp-logcard { flex: 1; min-height: 170px; display: flex; flex-direction: column; }
-/* console 尺寸与导出页同一套，收在 shared.css */
+/* .console 尺寸规则统一收在 shared.css */
 .m-block { margin-top: 16px; }
 .m-block:first-of-type { margin-top: 0; }
-.m-label { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 8px; }
+.m-label { font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 8px; }
 .m-cmdbox { position: relative; }
 .m-cmdbox code, .m-cmdbox pre {
   display: block; background: var(--card-alt); color: var(--text);
@@ -37,4 +37,14 @@
 @media (max-width: 560px) {
   .m-cmdbox code, .m-cmdbox pre { padding-right: 12px; padding-top: 46px; }
   .m-cmdbox .copy-btn { left: 8px; right: auto; }
+}
+
+/* 审计 A2：插件工具分区——与内置工具在视觉上区分开，标注权限来源 */
+.m-plugin-zone {
+  margin-top: 14px; padding-top: 12px;
+  border-top: 1px solid var(--border-base);
+}
+.m-plugin-head {
+  font-size: 12px; font-weight: 500; color: var(--warn);
+  margin-bottom: 8px;
 }

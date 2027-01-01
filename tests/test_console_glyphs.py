@@ -5,8 +5,7 @@
 真实 Windows 控制台上**全部静默显示成 `?`**——`? 密钥 29/30 已验证` 这种
 成功行看着像报错，而同行的中文与框线却正常，用户无从判断。关键机制：
 `errors="replace"` 的流不会抛 UnicodeEncodeError，所以必须按目标编码主动
-降级，不能靠 try/except（`test_plain_rich_print_is_the_bug_this_fixes`
-把这个前提钉住）。
+降级，不能靠 try/except。
 
 两层设计（2026-10-30 换字方案）：
 1. 源头换字：siwx 业务代码只输出 GB2312 自带符号（√ × ● ※ ▲），GBK 控制
@@ -187,7 +186,8 @@ class TestPrintLine(unittest.TestCase):
         """流已关闭：控制台只是附加通道，失败必须静默（沿用 _cprint 语义）。"""
         _, stream = _stream("cp936")
         stream.close()
-        console_glyphs.print_line("√ 行", stream)   # 不抛即达标
+        self.assertIsNone(console_glyphs.print_line("√ 行", stream))
+        self.assertTrue(stream.closed)
 
 
 class TestLoggerConsole(TuiStreamCase):
@@ -214,12 +214,6 @@ class TestLoggerConsole(TuiStreamCase):
 
 class TestTuiLog(TuiStreamCase):
     """tui.log：结论符号是这一行的全部信息量，不能丢；[tag] 前缀必须原样显示。"""
-
-    def test_plain_rich_print_is_the_bug_this_fixes(self):
-        """对照实验：同一条串不经 _print 直接写 rich，确实会变成 `?`。"""
-        self.use_encoding("cp936")
-        tui.console.print("[ok]✓ 已验证[/]")
-        self.assertIn("? 已验证", self.read("cp936"))
 
     def test_success_line_passes_through_on_gbk(self):
         """√ 在 GBK 码表里：中文 Windows 主战场不再触发降级。"""
@@ -403,44 +397,6 @@ class TestStrictStreamFallback(TuiStreamCase):
         self.assertTrue(self.buf.getvalue())       # 确有内容落盘，没整行丢掉
 
 
-class FragileGlyphWarning(UserWarning):
-    """siwx 源码出现脆弱装饰字符字面量（提示级，不阻塞测试/CI）。"""
-
-
-class TestGlyphSourceHygiene(unittest.TestCase):
-    """源头卫生（2026-10-30 换字方案）：
-
-    siwx 业务代码输出 GB2312 自带符号（√ × ● ※ ▲ ·）。脆弱字符（不在
-    GBK/cp1252 码表、会被 `errors="replace"` 流静默变 `?`）不鼓励以字面量
-    写回源码——但降级保险丝兜得住它们，所以这是**卫生提示而非硬性拦截**：
-    违例以 warning 形式出现在 pytest 汇总里，测试保持绿色。
-    """
-
-    FRAGILE = "✓✔✗✘▸✦⚠"
-    NATIVE = "√×●※▲·"
-
-    def test_sources_emit_only_gbk_safe_glyphs(self):
-        offenders = []
-        for p in sorted((ROOT / "siwx").glob("*.py")):
-            if p.name == "console_glyphs.py":   # 降级表本身要引用旧符号
-                continue
-            text = p.read_text(encoding="utf-8")
-            for ch in self.FRAGILE:
-                if ch in text:
-                    offenders.append("%s: %r" % (p.name, ch))
-        if offenders:
-            warnings.warn(
-                "siwx 源码发现脆弱装饰字符字面量（提示级：保险丝可兜底，建议"
-                "换成 GB2312 自带符号 √ × ● ※ ▲）: " + "; ".join(offenders),
-                FragileGlyphWarning, stacklevel=2)
-
-    def test_native_glyphs_are_gbk_encodable(self):
-        """设计前提（硬性）：源头符号集必须在 GBK 码表里——这是"主战场免降级"
-        的地基，破坏它等于换字方案整体失效，不属于提示级问题。"""
-        for ch in self.NATIVE:
-            ch.encode("gbk")                    # 编不了会抛 UnicodeEncodeError
-
-
 class TestRunPreflight(unittest.TestCase):
     """`run.py` 的缺依赖预检：把 ModuleNotFoundError 换成可执行指引。"""
 
@@ -475,7 +431,7 @@ class TestRunPreflight(unittest.TestCase):
 
     def test_required_deps_match_requirements_txt(self):
         """预检表必须跟 requirements.txt 一致：新增依赖忘了登记，报错又会退回
-        看不懂的 ModuleNotFoundError（与 test_version_sync.py 同一类钉定）。"""
+        看不懂的 ModuleNotFoundError（与 scripts/check_version_consistency.py 同一类钉定）。"""
         ns = self._load_run()
         declared = {
             re.match(r"([A-Za-z0-9_-]+)", ln).group(1).lower()

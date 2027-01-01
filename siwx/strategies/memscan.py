@@ -1,13 +1,41 @@
 """策略：全内存 x'<hex>' 字面量兜底扫描（对 WeChat < 4.1.10 有效）。
 
 逻辑移植自原 pc_wechat_exp.extract_keys_via_memory_scan。
+内存分块读取带 overlap，字面量跨块边界时也能命中；非 96 长度的字面量
+按滑窗产出候选（key + 可选内嵌 salt），统一经 page-1 HMAC 验证裁决。
 """
 import re
 
 from siwx import winproc
 from siwx.sqlcipher import verify_enc_key
 
-HEX_RE = re.compile(rb"x'([0-9a-fA-F]{64,192})'")
+HEX_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
+
+# 分块读取重叠字节数：覆盖最长字面量 "x'" + 192 hex + "'"（共 196B）及其
+# 在块边界被切开的情形，留少量余量。
+CHUNK_OVERLAP = 200
+
+
+def _key_windows(hex_str: str):
+    """在一条 hex 字面量里滑窗产出 (key_hex, embedded_salt_or_None)。
+
+    96 位 = key(64) + salt(32)（标准形态）；更长/更短的非标准长度按 32 位
+    步进尝试并对齐尾部，避免只认 96 位而漏掉升级后变长/带前缀的字面量。
+    """
+    n = len(hex_str)
+    if n < 64:
+        return
+    starts = [0]
+    if n > 96:
+        starts.extend(range(0, n - 63, 32))
+        starts.append(n - 64)
+    elif n != 96 and n > 64:
+        starts.append(n - 64)
+    for start in dict.fromkeys(starts):
+        if start < 0 or start + 64 > n:
+            continue
+        emb = hex_str[start + 64:start + 96] if start + 96 <= n else None
+        yield hex_str[start:start + 64], emb
 
 
 def extract(ctx) -> int:
@@ -36,24 +64,30 @@ def extract(ctx) -> int:
         try:
             regions = winproc.enum_regions(h)
             total_regions += len(regions)
-            for base, data in winproc.iter_chunks(h, regions, chunk_size=4 * 1024 * 1024):
+            for base, data in winproc.iter_chunks(
+                    h, regions, chunk_size=4 * 1024 * 1024,
+                    overlap=CHUNK_OVERLAP):
                 for m in HEX_RE.finditer(data):
                     literals += 1
-                    hex_str = m.group(1).decode()
-                    if len(hex_str) == 96:
-                        key_hex, salt_hex = hex_str[:64], hex_str[64:]
-                        if salt_hex in page1_by_salt and salt_hex not in key_map:
+                    hex_str = m.group(1).decode().lower()
+                    for key_hex, emb_salt in _key_windows(hex_str):
+                        if len(key_map) >= len(page1_by_salt):
+                            break
+                        try:
                             kb = bytes.fromhex(key_hex)
-                            if verify_enc_key(kb, page1_by_salt[salt_hex]):
-                                log(f"  [memscan] {salt_hex[:16]}… 已验证")
-                                key_map[salt_hex] = key_hex.lower()
-                                attrib[salt_hex] = "memscan"
-                    else:
-                        kb = bytes.fromhex(hex_str[:64])
-                        for salt, page1 in page1_by_salt.items():
-                            if salt not in key_map and verify_enc_key(kb, page1):
+                        except ValueError:
+                            continue
+                        if emb_salt and emb_salt in page1_by_salt:
+                            targets = [emb_salt] if emb_salt not in key_map else []
+                            targets.extend(s for s in page1_by_salt
+                                           if s not in key_map and s != emb_salt)
+                        else:
+                            targets = [s for s in page1_by_salt
+                                       if s not in key_map]
+                        for salt in targets:
+                            if verify_enc_key(kb, page1_by_salt[salt]):
                                 log(f"  [memscan] salt={salt[:16]}… 已验证")
-                                key_map[salt] = hex_str[:64].lower()
+                                key_map[salt] = key_hex
                                 attrib[salt] = "memscan"
                                 break
                     if len(key_map) >= len(page1_by_salt):

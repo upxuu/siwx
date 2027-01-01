@@ -15,11 +15,13 @@ ROUGH，且 siwx.log 文件通道与结构化环形轨口径脱节。本模块�
 import json
 import logging
 import os
+import threading
 
 from siwx import logger as _log
 
 _ENV_VAR = "SIWX_LOG_LEVEL"
 _LEVELS = ("rough", "detailed")
+_WRITE_LOCK = threading.Lock()
 
 
 def _settings_file():
@@ -44,10 +46,11 @@ def apply(level_name: str, persist: bool = False) -> str:
     logging.getLogger("siwx").setLevel(logging.DEBUG)
     if persist:
         try:
-            p = _settings_file()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({"level": level_name}), encoding="utf-8")
-        except OSError:
+            from siwx import paths as _paths
+            # 唯一临时名 + os.replace + 写锁：避免与后台/并发保存互相截断
+            _paths.atomic_write_json(_settings_file(), {"level": level_name},
+                                     lock=_WRITE_LOCK, indent=2)
+        except (OSError, TypeError, ValueError):
             pass  # 持久化失败只影响下次启动，不阻塞本次切换
     return level_name
 
@@ -59,9 +62,11 @@ def startup() -> str:
         return apply(env, persist=False)
     try:
         data = json.loads(_settings_file().read_text(encoding="utf-8"))
-        lvl = str(data.get("level", "")).strip().lower()
-        if lvl in _LEVELS:
-            return apply(lvl, persist=False)
-    except (OSError, ValueError):
-        pass
+        if isinstance(data, dict):
+            raw = data.get("level", "")
+            lvl = str(raw).strip().lower() if raw is not None else ""
+            if lvl in _LEVELS:
+                return apply(lvl, persist=False)
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass  # 配置缺失/损坏/非对象 JSON（[]/null/123）一律回默认，不阻塞启动
     return apply("rough", persist=False)

@@ -17,7 +17,7 @@
     siwx/ui/         → ui/
     siwx/assets/     → siwx/assets/
     siwx/templates/  → siwx/templates/
-    version.json     → .（自动更新链从 _MEIPASS 根目录读）
+    version.json     → .（随包副本；运行时更新以 siwx.__version__ 与远端 version.json 为准）
 - 可选二进制: siwx/vendor/silk-decoder/**/silk_v3_decoder(.exe) → vendor/silk-decoder/（仓库中不存在，代码会优雅跳过）
 - 隐藏导入: pilk
 ```
@@ -34,7 +34,7 @@
     siwx/ui/         → ui/
     siwx/assets/     → siwx/assets/
     siwx/templates/  → siwx/templates/
-    version.json     → .
+    version.json     → .（随包副本；运行时更新以 siwx.__version__ 与远端 version.json 为准）
 - 可选二进制: siwx/vendor/silk-decoder/**/silk_v3_decoder → vendor/silk-decoder/
 - 隐藏导入: pilk
 ```
@@ -90,14 +90,22 @@ Windows spawn 模式下，子进程以本 exe 重新拉起时，
 ### UI 资源
 
 ```python
-# server.py 中
+# siwx/app_factory.py
 def _ui_dir() -> Path:
+    """PyInstaller 打包后资源在 _MEIPASS，源码运行时在 siwx/ui。"""
     if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS) / "ui"
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "ui"
     return Path(__file__).resolve().parent / "ui"
+
+
+UI_DIR = _ui_dir()
 ```
 
-打包后资源在 `_MEIPASS` 临时目录。
+打包后资源在 `_MEIPASS` 临时目录，由 `app_factory.UI_DIR` 直接暴露。
+`version.json` 由 spec 的 `datas` 以 `(version.json, ".")` 放在 `_MEIPASS`
+根目录（Windows 单文件与 macOS `.app` 一致）；运行时自动更新的当前版本取自
+`siwx.__version__`、发布清单取自远端 `version.json`，随包副本用于产物内容核对与
+离线参考，勿手工改版本号。
 
 ### 隐藏导入
 
@@ -131,14 +139,15 @@ hiddenimports=["pilk"]
   },
   "sha256": "https://github.com/ImUpXuu/SIWX/releases/download/v5.0.3/SHA256SUMS.txt",
   "update_scripts": {
-    "windows": "https://raw.gh.1s.fan/ImUpXuu/SIWX/main/scripts/update_win.bat",
-    "macos": "https://raw.gh.1s.fan/ImUpXuu/SIWX/main/scripts/update_mac.sh"
+    "windows": "https://raw.githubusercontent.com/ImUpXuu/SIWX/main/scripts/update_win.bat",
+    "macos": "https://raw.githubusercontent.com/ImUpXuu/SIWX/main/scripts/update_mac.sh"
   }
 }
 ```
 
 > 说明：`version.json` 由 `scripts/generate_version_json.py` 从 `siwx.__version__`
-> 与 tag 注释自动生成，勿手工维护版本号。
+> 与 tag 注释自动生成，勿手工维护版本号；`update_scripts` 必须指向权威源
+> `raw.githubusercontent.com`（不使用第三方反代镜像）。
 
 ---
 
@@ -148,19 +157,28 @@ hiddenimports=["pilk"]
 
 ```yaml
 # 触发条件: PR / push main / push tag v* / workflow_dispatch
+# 权限: 顶层 contents: read；仅 release 与 version-json job 单独授予 contents: write
 # test（矩阵，fail-fast=false）:
-#   windows-latest × Python 3.12 / 3.11 / 3.10  +  macos-latest × 3.12
-#   1. 安装 requirements.txt + requirements-dev.txt
-#   2. 前端 JS 语法检查（app.js / common.js / pages/*.js / renderer.js
+#   ubuntu-latest × 3.12 / windows-latest × 3.12·3.11·3.10 / macos-latest × 3.12
+#   1. 隐私红线扫描：PR/push 新增行 + 区间内提交信息；tag 扫描标签注释
+#   2. 静默 except 门禁 / 四处版本号与 UI_VERSION 缓存戳一致性
+#   3. 安装 requirements.txt + requirements-dev.txt
+#   4. 轻量打包/资源导入校验（ui/assets/templates/version.json、spec datas、app_factory 导入）
+#   5. 前端 JS 语法检查（app.js / common.js / pages/*.js / renderer.js
 #      复制成临时 .mjs 后逐个 node --check）
-#   3. 全量 pytest（含 issue 模板不得被静默跳过的断言）
-# version-guard: tag ref 上校验 tag ↔ siwx.__version__
-# build-windows / build-macos（仅 tag 或手动触发）:
+#   6. 贡献模板 YAML 校验
+#   7. 全量 pytest
+# version-guard: tag ref 上校验 tag ↔ siwx.__version__ 与四处版本号 --expect
+# build-windows / build-macos（仅 tag 或手动触发；手动触发只构建不发布）:
 #   1. 安装 requirements.txt + requirements-build.txt
 #   2. PyInstaller 打包 → 产物 --help 冒烟 → 重命名 / 打 DMG
-# release: 汇总产物 → SHA256SUMS.txt → GitHub Release
-# version-json: Release 产出资产后再回写 version.json 到 main
+# release（仅 tag ref）: 汇总产物 → SHA256SUMS.txt → GitHub Release
+# version-json（仅 tag ref）: Release 产出资产后再回写 version.json 到 main
 ```
+
+> `workflow_dispatch` 用于手动验证打包产物（build-* 会运行），但 **不会触发
+> release / version-json**：分支名不是发布 tag，误发布会产生错误标签的
+> Release 并把 version.json 写坏。
 
 > macOS 的 test job 是全量 pytest，不是 `continue-on-error`：平台差异要暴露成红灯，
 > 而不是被静默忽略。

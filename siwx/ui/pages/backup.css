@@ -1,8 +1,5 @@
-@import url('./export.css');
-
-/* 加密备份页 —— 布局/列表/表单全部复用导出页（export-wrap/e-list/e-sess/
-   f-grid2/f-checks，@import 必须置于首行）；本文件只写 backup 特有的
-   模式卡、kill 确认框与历史包列表。 */
+/* 加密备份页 —— 布局/列表/表单复用 shared.css + export.css（由 app.js ensureCss 按序注入）；
+   本文件只写 backup 特有的模式卡、kill 确认框与历史包列表。 */
 
 .b-gap { margin-top: 14px; }
 
@@ -19,12 +16,12 @@
   gap: 10px;
   align-items: flex-start;
   padding: 14px 16px;
-  border: 1.5px solid var(--line);
+  border: 1px solid var(--border-base);
   border-radius: var(--radius-lg);
   background: var(--card);
   cursor: pointer;
-  transition: border-color .15s, background .15s;
-  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  box-shadow: var(--elevation-xs);
 }
 
 .b-entry-card:has(input:checked) {
@@ -61,9 +58,34 @@
 .b-new { color: var(--accent-fg); font-weight: 700; }
 
 .b-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
   font-size: 12px;
   color: var(--muted);
   margin: 10px 0 4px;
+}
+
+.b-report-head b { color: var(--accent-fg); }
+
+.b-report-bulk { display: inline-flex; gap: 6px; }
+
+/* 差异报告完整列表：固定高度内部滚动，避免几百个联系人把确认按钮顶出视野 */
+.b-report-scroll {
+  max-height: 340px;
+  overflow-y: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 0 8px;
+}
+
+.b-report-scroll .b-report-row-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--card);
 }
 
 .b-report-row {
@@ -111,10 +133,10 @@
   gap: 8px;
   align-items: flex-start;
   padding: 10px 12px;
-  border: 1.5px solid var(--line);
-  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-base);
+  border-radius: var(--radius-md);
   cursor: pointer;
-  transition: border-color .15s, background .15s;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
 
 .b-mode:has(input:checked) {
@@ -142,7 +164,7 @@
 
 .b-ok { color: var(--accent-fg); font-weight: 700; margin: 10px 0 4px; }
 
-.b-fail { color: #e64340; font-weight: 700; margin: 10px 0 4px; }
+.b-fail { color: var(--danger); font-weight: 700; margin: 10px 0 4px; }
 
 /* 历史包列表 */
 .b-pack {
@@ -176,32 +198,23 @@
   font-size: 13px;
 }
 
-/* 「允许终止微信」确认对话框 */
-.b-kill-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, .45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 300;
-}
-
-.b-kill-mask.hidden { display: none; }
+/* 「关闭微信」确认对话框（原生 <dialog>.showModal()） */
+.b-kill-mask::backdrop { background: var(--scrim); }
 
 .b-kill-dialog {
   width: min(420px, calc(100vw - 48px));
-  background: var(--card, #fff);
+  background: var(--card);
+  border: 1px solid var(--border-base);
   border-radius: var(--radius-lg);
   padding: 20px 22px;
-  box-shadow: 0 18px 50px rgba(0, 0, 0, .25);
+  box-shadow: var(--elevation-modal);
 }
 
-.b-kill-dialog h3 { margin: 0 0 10px; font-size: 16px; }
+.b-kill-dialog h3 { margin: 0 0 10px; font-size: 16px; font-weight: 600; }
 
 .b-kill-dialog p { margin: 0 0 8px; font-size: 13px; line-height: 1.6; }
 
-.b-kill-pids { font-family: monospace; }
+.b-kill-pids { font-family: var(--font-mono); }
 
 .b-kill-sub { color: var(--muted); }
 

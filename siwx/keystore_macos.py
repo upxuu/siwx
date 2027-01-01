@@ -37,6 +37,8 @@ import ctypes
 import ctypes.util
 import os
 import sys
+import threading
+import uuid
 
 from Crypto.Cipher import AES
 
@@ -82,6 +84,10 @@ def decrypt_with_key(blob: bytes, key: bytes) -> bytes:
         raise ValueError("不是 SIWXKEY2 密文")
     if len(key) != KEY_LEN:
         raise ValueError("文件密钥长度必须是 32 字节")
+    # 最小长度：magic + mode + version + nonce + ct_len + tag（密文可为 0 字节）
+    min_len = len(MAGIC) + 2 + NONCE_LEN + 4 + TAG_LEN
+    if len(blob) < min_len:
+        raise ValueError("密钥库密文被截断或损坏")
     head = len(MAGIC)
     mode = blob[head]
     version = blob[head + 1]
@@ -162,6 +168,8 @@ class _SecurityKeychain:
 
         sec.SecItemAdd.restype = ctypes.c_int32
         sec.SecItemAdd.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        sec.SecItemUpdate.restype = ctypes.c_int32
+        sec.SecItemUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         sec.SecItemCopyMatching.restype = ctypes.c_int32
         sec.SecItemCopyMatching.argtypes = [ctypes.c_void_p,
                                             ctypes.POINTER(ctypes.c_void_p)]
@@ -192,7 +200,7 @@ class _SecurityKeychain:
                 try:
                     self._cf.CFRelease(r)
                 except Exception:
-                    pass
+                    pass    # 兜底释放 CF 句柄，避免清理失败掩盖主路径异常
 
     # -- 公共操作 -----------------------------------------------------
     def get_with(self, service: str, account: str) -> bytes | None:
@@ -219,8 +227,35 @@ class _SecurityKeychain:
             self._release(d, result, svc, acc)
 
     def set(self, service: str, account: str, data: bytes) -> None:
-        # 先删后加：避免 errSecDuplicateItem，同时保证条目属性（accessible）正确
-        self.delete(service, account)
+        # 先 add，重复则原地 update；绝不先 delete 再 add——add 失败（锁定/
+        # 权限/资源不足）时旧 key 已被删掉，会让已加密的密钥库永久解不开。
+        svc = self._cfstr(service)
+        acc = self._cfstr(account)
+        val = self._cfdata(data)
+        item = self._dict([(self.k_class, self.k_class_generic),
+                           (self.k_attr_service, svc),
+                           (self.k_attr_account, acc),
+                           (self.k_value_data, val),
+                           (self.k_attr_accessible, self.k_accessible)])
+        query = self._dict([(self.k_class, self.k_class_generic),
+                            (self.k_attr_service, svc),
+                            (self.k_attr_account, acc)])
+        attrs = self._dict([(self.k_value_data, val)])
+        try:
+            status = self._sec.SecItemAdd(item, None)
+            if status == _ERR_DUPLICATE_ITEM:
+                status = self._sec.SecItemUpdate(query, attrs)
+            if status != _ERR_SUCCESS:
+                raise OSError(f"SecItemAdd/SecItemUpdate 失败 status={status}")
+        finally:
+            self._release(item, query, attrs, svc, acc, val)
+
+    def add_if_absent(self, service: str, account: str, data: bytes) -> bool:
+        """仅当条目不存在时新增（竞争安全）。
+
+        返回 True=本次写入成功；False=条目已存在（可能刚被另一进程写入，
+        调用方应读回对方的值而不是覆盖）。其它错误抛 OSError。
+        """
         svc = self._cfstr(service)
         acc = self._cfstr(account)
         val = self._cfdata(data)
@@ -231,8 +266,11 @@ class _SecurityKeychain:
                            (self.k_attr_accessible, self.k_accessible)])
         try:
             status = self._sec.SecItemAdd(item, None)
-            if status != _ERR_SUCCESS:
-                raise OSError(f"SecItemAdd 失败 status={status}")
+            if status == _ERR_SUCCESS:
+                return True
+            if status == _ERR_DUPLICATE_ITEM:
+                return False
+            raise OSError(f"SecItemAdd 失败 status={status}")
         finally:
             self._release(item, svc, acc, val)
 
@@ -262,6 +300,7 @@ class _SecurityKeychain:
 
 _backend = None
 _state = {"checked": False, "ok": False, "reason": ""}
+_STATE_LOCK = threading.RLock()
 
 
 def _disable_requested() -> bool:
@@ -280,35 +319,46 @@ def available() -> bool:
     """Keychain 是否可用（含一次性自检：写入/读回/删除临时项）。
 
     任何失败都返回 False —— 调用方据此回退到旧行为（明文 0600），
-    而不是把用户卡在「读不出密钥」的状态。
+    而不是把用户卡在「读不出密钥」的状态。_state 由锁保护，避免多线程
+    同时判定/互相读到半初始化状态；自检用唯一 service 并在 finally 删除，
+    进程被杀/异常也不会留下固定名的残留项。
     """
-    if _state["checked"]:
-        return _state["ok"]
-    _state["checked"] = True
-    if sys.platform != "darwin":
-        _state["reason"] = "非 macOS"
-        return False
-    if _disable_requested():
-        _state["reason"] = "SIWX_KEYCHAIN_DISABLE 已设置"
-        return False
-    try:
-        backend = _get_backend()
-        probe = SERVICE + ".selftest"
+    with _STATE_LOCK:
+        if _state["checked"]:
+            return _state["ok"]
+        _state["checked"] = True
+        if sys.platform != "darwin":
+            _state["reason"] = "非 macOS"
+            _state["ok"] = False
+            return False
+        if _disable_requested():
+            _state["reason"] = "SIWX_KEYCHAIN_DISABLE 已设置"
+            _state["ok"] = False
+            return False
+        probe = f"{SERVICE}.selftest.{os.getpid()}.{uuid.uuid4().hex}"
         sample = b"siwx-keychain-probe"
-        backend.set(probe, ACCOUNT, sample)
-        got = backend.get_with(probe, ACCOUNT)
-        backend.delete(probe, ACCOUNT)
-        if got != sample:
-            raise OSError("Keychain 自检读回不一致")
-        _state["ok"] = True
-    except Exception as e:  # 框架缺失/钥匙串锁定/无 GUI 会话等
-        _state["reason"] = f"{type(e).__name__}: {e}"
-        _state["ok"] = False
-    return _state["ok"]
+        try:
+            backend = _get_backend()
+            try:
+                backend.set(probe, ACCOUNT, sample)
+                got = backend.get_with(probe, ACCOUNT)
+                if got != sample:
+                    raise OSError("Keychain 自检读回不一致")
+                _state["ok"] = True
+            finally:
+                try:
+                    backend.delete(probe, ACCOUNT)
+                except Exception:
+                    pass    # 清理探测项失败不掩盖主路径结论
+        except Exception as e:  # 框架缺失/钥匙串锁定/无 GUI 会话等
+            _state["reason"] = f"{type(e).__name__}: {e}"
+            _state["ok"] = False
+        return _state["ok"]
 
 
 def unavailable_reason() -> str:
-    return _state["reason"]
+    with _STATE_LOCK:
+        return _state["reason"]
 
 
 def get_key() -> bytes | None:
@@ -326,11 +376,34 @@ def delete_key() -> None:
 
 
 def ensure_key() -> bytes:
+    """确保 Keychain 有文件密钥；并发首次创建时只让一个写者胜出。
+
+    旧实现 get→None→生成→set（先删后加）：两个进程同时首次加密会互相覆盖
+    文件密钥，先加密的那份密钥库从此再也解不开。改用 add_if_absent：竞争
+    失败方读回胜出方写入的 key，绝不覆盖。
+    """
+    backend = _get_backend()
+    for _ in range(3):
+        key = get_key()
+        if key is not None and len(key) == KEY_LEN:
+            return key
+        fresh = backend.random_bytes(KEY_LEN)
+        add_if_absent = getattr(backend, "add_if_absent", None)
+        if add_if_absent is None:
+            # 兼容没有 add_if_absent 的替身后端
+            set_key(fresh)
+            return fresh
+        if add_if_absent(SERVICE, ACCOUNT, fresh):
+            return fresh
+        if key is not None and len(key) != KEY_LEN:
+            # 存量条目长度非法（损坏）：显式覆盖修复
+            set_key(fresh)
+            return fresh
+        # 竞争：对方刚写入 → 下一轮 get_key 读回对方的 key
     key = get_key()
-    if key is None or len(key) != KEY_LEN:
-        key = _get_backend().random_bytes(KEY_LEN)
-        set_key(key)
-    return key
+    if key is not None and len(key) == KEY_LEN:
+        return key
+    raise OSError("无法确保 Keychain 文件密钥（并发竞争）")
 
 
 def encrypt(data: bytes) -> bytes:

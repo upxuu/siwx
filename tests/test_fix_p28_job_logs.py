@@ -25,23 +25,24 @@ class TestJobLogDesensitize(IsolatedRootCase):
 
     def setUp(self):
         super().setUp()
-        from siwx import server
-        self.server = server
+        from siwx import jobs, logger, server
+        self.jobs = jobs
+        self.log = logger
         self.client = server.app.test_client()
-        self._saved_job = dict(server._job)
-        server._job.update({
+        self._saved_job = dict(jobs._job)
+        jobs._job.update({
             "running": True, "done": False, "ok": False, "mode": "export",
             "logs": [], "report": None, "error": None,
             "export_dir": None, "progress": {"pct": 0, "msg": ""},
         })
 
     def tearDown(self):
-        self.server._job.clear()
-        self.server._job.update(self._saved_job)
+        self.jobs._job.clear()
+        self.jobs._job.update(self._saved_job)
         super().tearDown()
 
     def _job_log(self, msg):
-        self.server._job["logs"].append([int(time.time() * 1000), msg])
+        self.jobs._job["logs"].append([int(time.time() * 1000), msg])
 
     def test_api_job_masks_wxid_paths_and_keys(self):
         self._job_log(f"提取账号 {_WXID} 完成（account={_ALIAS}）")
@@ -63,12 +64,12 @@ class TestJobLogDesensitize(IsolatedRootCase):
         """同一条原文，/api/job 与 /api/logs 必须产出相同的脱敏文本。"""
         msg = f"提取账号 {_WXID}，输出 D:\\siwx_test_out\\{_WXID}\\db_storage"
         ts = int(time.time() * 1000)
-        self.server._job["logs"].append([ts, msg])
-        self.server._LOG_RING.append([ts, msg])
+        self.jobs._job["logs"].append([ts, msg])
+        self.jobs._LOG_RING.append([ts, msg])
         job_texts = [str(it[1]) for it in self.client.get("/api/job").get_json()["logs"]]
         merged = self.client.get("/api/logs").get_json()["logs"]
         merged_texts = [str(it[1] if len(it) == 2 else it[3]) for it in merged]
-        masked = self.server.log.desensitize_msg(msg)
+        masked = self.log.desensitize_msg(msg)
         self.assertIn(masked, job_texts)
         self.assertIn(masked, merged_texts, "/api/logs 也应含同口径脱敏行")
         self.assertNotIn(_WXID, "\n".join(merged_texts))
@@ -78,7 +79,7 @@ class TestJobLogDesensitize(IsolatedRootCase):
         msg = f"提取账号 {_WXID} 完成"
         self._job_log(msg)
         self.client.get("/api/job")
-        self.assertIn(msg, [it[1] for it in self.server._job["logs"]])
+        self.assertIn(msg, [it[1] for it in self.jobs._job["logs"]])
 
 
 class TestBackupJobLogDesensitize(IsolatedRootCase):

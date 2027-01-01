@@ -20,6 +20,7 @@ exe 换上新版本号」，而不是硬编码的 stories-in-wx.exe——后者�
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -27,7 +28,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
+from urllib.parse import unquote, urljoin, urlsplit
 
 from siwx import logger as log
 from siwx import paths
@@ -45,15 +50,24 @@ DOWNLOAD_TIMEOUT = 300
 #   权威源拉取：version.json 提供的下载/哈希 URL 必须落在下方白名单（且在
 #   本仓库路径下），否则跳过该候选（GitHub Release 直链兜底不受影响）；
 # - raw.gh.1s.fan（第三方 GitHub 反代）只用于 version.json 的版本号发现
-#   （见 VERSION_URLS），绝不参与哈希/产物下载。反代被投毒时只能污染版本号
-#   竞争（最坏导致权威源下载 404 的 DoS），无法伪造可执行的更新内容。
+#   （见 VERSION_URLS），绝不参与哈希/产物下载，且其 manifest 自带的
+#   sha256/assets 声明一律丢弃、改由权威 github.com 路径重建（防镜像自证）。
+#   反代被投毒时最坏导致权威源下载 404 的 DoS，无法伪造可执行的更新内容。
 _ALLOWED_UPDATE_HOSTS = {
     "github.com", "raw.githubusercontent.com",
 }
 
-# 不放行 objects.githubusercontent.com（P2-5）：该域托管任意公开仓库 release
-# 资产的签名 URL，攻击者下载自己恶意仓库的资产即可拿到合法 URL 塞进 manifest。
-# github.com 的 release 直链会 302 到该域，urllib 自动跟随重定向，无需放行。
+# GitHub Release 直链会 302 到自己的签名资产 CDN。仅允许作为「通过校验的
+# github.com 本仓库 release 路径」的重定向下一跳（见 _redirect_url_allowed），
+# 绝不放入 manifest 白名单（测试守护）。
+_GITHUB_RELEASE_CDN_HOSTS = frozenset({
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+
+# 不入 manifest 白名单：该域托管任意公开仓库 release 资产的签名 URL，攻击者
+# 下载自己恶意仓库的资产即可拿到合法 URL 塞进 manifest。但允许作为已通过校验
+# 的 github.com 本仓库 release 直链的 302 下一跳，由 _SafeRedirectHandler 逐跳校验。
 
 # 只认域名时 github.com/attacker/repo 一样放行——白名单形同虚设。产物与哈希
 # URL 还必须落在本仓库路径下，即使 manifest 被篡改也无法把下载源指到别处。
@@ -62,6 +76,10 @@ _REPO_PATH_PREFIX = f"/{GITHUB_REPO}/releases/"
 # version 字段会被拼进文件名 / 安装目标路径 / 正则替换模板，必须是严格语义
 # 版本；否则 "9.9.9/../../.." 能逃出 tmp_dir/app_dir 并最终被 Popen 执行。
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+){0,2}$")
+
+# run_update 单飞锁：并发触发会同时下载到同一临时目录、互相覆盖安装目标，
+# 甚至重复拉起新进程；同一进程内只允许一个更新任务在跑。
+_UPDATE_LOCK = threading.Lock()
 
 
 def valid_version(v) -> bool:
@@ -72,11 +90,42 @@ def valid_version(v) -> bool:
 def _host_allowed(url: str) -> bool:
     """URL 的 host 是否在更新链白名单内。"""
     try:
-        from urllib.parse import urlsplit
         host = (urlsplit(url).hostname or "").lower()
     except ValueError:
         return False
     return host in _ALLOWED_UPDATE_HOSTS
+
+
+def _url_has_unsafe_chars(url: str) -> bool:
+    """空白/控制字符/反斜杠/内嵌 userinfo 等一律视为不安全 URL 字符。"""
+    if not isinstance(url, str) or not url:
+        return True
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return True
+    return "\\" in url
+
+
+def _path_is_clean(path: str) -> bool:
+    """路径不得含 //、编码点段（%2e/%2f/%5c）、点段（. / ..）或反斜杠。"""
+    if not path.startswith("/") or "//" in path:
+        return False
+    low = path.lower()
+    if "%2e" in low or "%2f" in low or "%5c" in low:
+        return False
+    try:
+        decoded = unquote(path)
+    except Exception:  # noqa: BLE001 编码非法按不安全处理
+        return False
+    if "\\" in decoded or "//" in decoded:
+        return False
+    if any(seg in (".", "..") for seg in decoded.split("/")):
+        return False
+    # 双重编码（%252e）再解一次仍可能藏点段
+    decoded2 = unquote(decoded)
+    if decoded2 != decoded and any(
+            seg in (".", "..") for seg in decoded2.split("/")):
+        return False
+    return True
 
 
 def _manifest_url_allowed(url: str) -> bool:
@@ -84,21 +133,93 @@ def _manifest_url_allowed(url: str) -> bool:
 
     - 强制 https（P2-4）：明文 http 的 URL 可被中间人整体替换；
     - 仅权威源放行（P1-4）：第三方反代 raw.gh.1s.fan 只用于版本号发现，
-      出现在哈希/产物位置一律拒绝。"""
-    from urllib.parse import urlsplit
+      出现在哈希/产物位置一律拒绝；
+    - 拒绝 userinfo、非 443 端口、反斜杠、//、点段与 %2e/%2f/%5c 等编码点段；
+    - 先 posixpath.normpath 规范化，再校验本仓库路径前缀，防前缀绕过。"""
+    if _url_has_unsafe_chars(url):
+        return False
     try:
         u = urlsplit(url)
     except ValueError:
         return False
     if (u.scheme or "").lower() != "https":
         return False
+    if u.username is not None or u.password is not None or "@" in u.netloc:
+        return False
+    try:
+        port = u.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
     host = (u.hostname or "").lower()
     if host not in _ALLOWED_UPDATE_HOSTS:
         return False
+    path = u.path or ""
+    if not _path_is_clean(path):
+        return False
+    norm = posixpath.normpath(unquote(path))
+    if not norm.startswith("/") or norm.startswith("//"):
+        return False
+    if any(seg in (".", "..") for seg in norm.split("/")):
+        return False
     if host == "github.com":
-        return u.path.startswith(_REPO_PATH_PREFIX)
+        return norm.startswith(_REPO_PATH_PREFIX)
     # raw.githubusercontent.com
-    return u.path.startswith(f"/{GITHUB_REPO}/")
+    return norm.startswith(f"/{GITHUB_REPO}/")
+
+
+def _redirect_url_allowed(url: str, previous_url: str = "") -> bool:
+    """重定向逐跳校验：目标必须是权威白名单 URL；仅例外允许从通过校验的
+    github.com 本仓库 release 路径跳转到 GitHub 自己的签名资产 CDN（https）。
+
+    任何 https -> http 降级、userinfo、非 443 端口、路径穿越都会被拒绝。"""
+    if _manifest_url_allowed(url):
+        return True
+    if _url_has_unsafe_chars(url) or not isinstance(previous_url, str):
+        return False
+    if not _manifest_url_allowed(previous_url):
+        return False
+    try:
+        prev = urlsplit(previous_url)
+        cur = urlsplit(url)
+    except ValueError:
+        return False
+    if (prev.hostname or "").lower() != "github.com":
+        return False
+    if (cur.scheme or "").lower() != "https":
+        return False
+    if cur.username is not None or cur.password is not None or "@" in cur.netloc:
+        return False
+    try:
+        port = cur.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    if (cur.hostname or "").lower() not in _GITHUB_RELEASE_CDN_HOSTS:
+        return False
+    return _path_is_clean(cur.path or "")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """每一跳重定向都重新跑白名单校验，禁止 https->http 降级与任意跳转。"""
+
+    max_redirections = 8
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        prev = getattr(req, "full_url", "") or ""
+        target = urljoin(prev, newurl or "")
+        if not _redirect_url_allowed(target, prev):
+            log.warn("update", f"[download] 拒绝不安全重定向: {prev} -> {target}")
+            raise urllib.error.HTTPError(
+                target, code, "redirect target not allowed", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _safe_opener():
+    """带逐跳白名单校验的 urllib opener。"""
+    return urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def current_version() -> str:
@@ -128,7 +249,10 @@ def fetch_remote_version() -> dict | None:
     更新代理可能短时间缓存旧的 version.json，因此不能在第一个有效响应处
     直接返回。每个请求同时带上防缓存参数和请求头，并在可用结果中选择最高
     版本；这样代理仍为旧版时，也能采用 GitHub Raw 上已经发布的新版本。
-    """
+
+    第三方反代（非权威 host）只作「版本号发现」：其 manifest 自带的
+    sha256 / assets 声明一律丢弃，改由权威 github.com 本仓库路径重建，
+    杜绝镜像用自己托管的 SHA 清单自证产物。"""
     import urllib.parse
     import urllib.request
 
@@ -158,6 +282,9 @@ def fetch_remote_version() -> dict | None:
                         log.warn("update", f"[check] {base_url} 的下载/哈希地址不在本仓库"
                                            f"路径下，已忽略该来源")
                         continue
+                    if not _host_allowed(base_url):
+                        # 镜像很可能被投毒：丢弃其 SHA/资产声明，仅保留版本号
+                        data = _authoritative_manifest(data)
                     candidates.append(data)
         except Exception as e:
             # 网络错误全部丢弃会让"无更新"与"检查失败"对前端不可区分
@@ -168,6 +295,22 @@ def fetch_remote_version() -> dict | None:
     if not candidates:
         return None
     return max(candidates, key=lambda item: _version_tuple(item.get("version", "")))
+
+
+def _authoritative_manifest(data: dict) -> dict:
+    """用权威 github.com 本仓库 release 路径重建 manifest 的下载/哈希声明。"""
+    ver = data.get("version", "")
+    base = f"https://github.com/{GITHUB_REPO}/releases/download/v{ver}"
+    return {
+        "version": ver,
+        "date": data.get("date", ""),
+        "notes": data.get("notes", ""),
+        "assets": {
+            "windows": f"{base}/stories-in-wx-v{ver}-windows-x64.exe",
+            "macos_dmg": f"{base}/stories-in-wx-v{ver}-macos.dmg",
+        },
+        "sha256": f"{base}/SHA256SUMS.txt",
+    }
 
 
 def _version_tuple(v: str) -> tuple:
@@ -185,10 +328,22 @@ def _manifest_download_urls_ok(remote: dict) -> bool:
     fetch_remote_version 取的是「版本号最大者」——但代理域名已不在
     _manifest_url_allowed 的白名单内，被投毒的 manifest 只能引用权威源 URL，
     最坏情况是伪造版本号导致权威源下载 404（DoS），无法让客户端执行
-    攻击者内容。
-    """
-    urls = [remote.get("sha256") or ""] + list((remote.get("assets") or {}).values())
-    return all(_manifest_url_allowed(u) for u in urls if u)
+    攻击者内容。assets 必须是 dict（列表/字符串等畸形结构一律拒绝）。"""
+    if not isinstance(remote, dict):
+        return False
+    assets = remote.get("assets")
+    if assets is None:
+        assets = {}
+    if not isinstance(assets, dict):
+        return False
+    sha_url = remote.get("sha256") or ""
+    urls = [sha_url] + list(assets.values())
+    for u in urls:
+        if not u:
+            continue
+        if not _manifest_url_allowed(u):
+            return False
+    return True
 
 
 def has_update() -> tuple[bool, dict | None, str]:
@@ -216,12 +371,17 @@ def _asset_name(remote: dict, plat: str) -> str:
 
 def _asset_urls(remote: dict, plat: str) -> list:
     """候选下载地址：version.json 提供的在前（权威域名白名单校验），GitHub
-    Release 直链兜底在后。"""
+    Release 直链兜底在后。assets 非 dict 时忽略其声明。"""
     ver = remote.get("version", "")
+    if not valid_version(ver):
+        return []
     urls = []
     key = "macos_dmg" if plat == "macos" else "windows"
-    primary = (remote.get("assets") or {}).get(key, "")
-    if primary and _manifest_url_allowed(primary):
+    assets = remote.get("assets")
+    if not isinstance(assets, dict):
+        assets = {}
+    primary = assets.get(key, "")
+    if isinstance(primary, str) and primary and _manifest_url_allowed(primary):
         urls.append(primary)
     fallback = (f"https://github.com/{GITHUB_REPO}/releases/download/"
                 f"v{ver}/{_asset_name(remote, plat)}")
@@ -233,14 +393,17 @@ def _asset_urls(remote: dict, plat: str) -> list:
 def _download_file(url: str, dest: Path, attempts: int = 2) -> bool:
     """下载文件到 dest，失败重试。
 
-    白名单校验只作用于调用方传入的 manifest 声明 URL（必须是权威域）；
-    urllib 会自动跟随重定向（github.com release 直链 302 到
-    objects.githubusercontent.com），重定向落点不做二次白名单校验。"""
-    import urllib.request
+    初始 URL 必须通过 manifest 白名单；重定向由 _SafeRedirectHandler 逐跳
+    重新校验（仅允许 https，github.com release 可跳转到 GitHub 自身资产
+    CDN），任何 https->http 降级或非白名单跳转都会被拒绝。"""
+    if not _manifest_url_allowed(url):
+        log.warn("update", "[download] 拒绝不在白名单内的下载地址")
+        return False
     for i in range(attempts):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "stories-in-wx"})
-            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r, \
+            opener = _safe_opener()
+            with opener.open(req, timeout=DOWNLOAD_TIMEOUT) as r, \
                     open(dest, "wb") as f:
                 while True:
                     chunk = r.read(1 << 16)
@@ -294,20 +457,33 @@ def _get_asset_sha(remote: dict, platform_key: str) -> str:
     """从远程 version.json 获取指定平台产物的 SHA-256。
 
     哈希 URL 同样受权威域名白名单约束（审计 S1/S5/P1-4）：哈希源不在
-    白名单内时返回空串，由 run_update 拒绝安装，而不是静默跳过校验。"""
+    白名单内时返回空串，由 run_update 拒绝安装，而不是静默跳过校验。
+    manifest 未提供 sha256 时（如仅从镜像发现版本号后已清洗），回落到
+    权威 github.com 本仓库的 SHA256SUMS.txt；重定向逐跳校验。"""
     sha_url = remote.get("sha256", "")
     asset_name = _asset_name(remote, platform_key)
-    if not sha_url or not asset_name:
+    ver = remote.get("version", "")
+    if not valid_version(ver) or not asset_name:
         return ""
+    if sha_url and not isinstance(sha_url, str):
+        return ""
+    if not sha_url:
+        sha_url = (f"https://github.com/{GITHUB_REPO}/releases/download/"
+                   f"v{ver}/SHA256SUMS.txt")
     if not _manifest_url_allowed(sha_url):
         return ""
     try:
-        import urllib.request
         req = urllib.request.Request(sha_url, headers={"User-Agent": "stories-in-wx"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        opener = _safe_opener()
+        with opener.open(req, timeout=30) as r:
             for line in r.read().decode("utf-8").splitlines():
-                if asset_name in line:
-                    return line.split()[0]
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                digest = parts[0]
+                fname = parts[-1].lstrip("*").rsplit("/", 1)[-1]
+                if fname == asset_name and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                    return digest
     except Exception as e:
         # sha 拉取失败会让 run_update 拒绝安装（fail-closed），必须留痕
         log.warn("update", f"[sha] SHA-256 清单拉取失败: {type(e).__name__}: {e}")
@@ -315,14 +491,29 @@ def _get_asset_sha(remote: dict, platform_key: str) -> str:
 
 
 def run_update(remote: dict, progress=None) -> dict:
-    """执行更新。返回 {"ok": bool, "message": str}。"""
+    """执行更新。返回 {"ok": bool, "message": str}。
+
+    单飞保护：模块级锁保证同一进程内同时只有一次更新（下载/覆盖/拉起）。"""
     if not is_frozen():
         return {"ok": False, "message": "源码运行模式，请手动 git pull 更新"}
 
     plat = system_platform()
     if plat not in ("windows", "macos"):
         return {"ok": False, "message": f"不支持的平台: {plat}"}
+    if not isinstance(remote, dict):
+        return {"ok": False, "message": "远程版本信息格式非法"}
 
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        log.warn("update", "[run] 已有更新任务正在进行，拒绝并发更新")
+        return {"ok": False, "message": "已有更新任务正在进行，请稍候"}
+    try:
+        return _run_update_locked(remote, plat, progress)
+    finally:
+        _UPDATE_LOCK.release()
+
+
+def _run_update_locked(remote: dict, plat: str, progress) -> dict:
+    """已持有单飞锁的更新执行体。"""
     ver = remote.get("version", "")
     if not ver:
         return {"ok": False, "message": "远程版本信息缺少 version 字段"}
@@ -331,6 +522,10 @@ def run_update(remote: dict, progress=None) -> dict:
     if not valid_version(ver):
         log.warn("update", f"[run] version 字段格式非法，拒绝安装: {ver!r}")
         return {"ok": False, "message": f"远程版本号格式非法，已拒绝安装: {ver}"}
+    assets = remote.get("assets")
+    if assets is not None and not isinstance(assets, dict):
+        log.warn("update", "[run] assets 字段格式非法，拒绝安装")
+        return {"ok": False, "message": "远程版本信息 assets 字段格式非法，已拒绝安装"}
 
     # 拒绝降级/重装（P2-12）：do_update 已按 has_update() 拦过一层，但
     # run_update 是安装入口，必须自己兜底——远程 manifest 可能是同版本或
@@ -342,38 +537,38 @@ def run_update(remote: dict, progress=None) -> dict:
 
     log.info("update", f"[run] 开始更新: v{cur} → v{ver} "
                        f"平台={plat}")
-    # 下载到系统临时目录；装到哪个盘由安装阶段决定（支持跨盘复制）
-    tmp_dir = Path(tempfile.gettempdir()) / "siwx_update"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    dest = tmp_dir / _asset_name(remote, plat)
-    if not validate.within(dest, tmp_dir):
-        return {"ok": False, "message": "产物落地路径越界，已拒绝安装"}
+    # 每次更新独占临时目录（mkdtemp 防并发/残留覆盖），完成或失败都清理
+    tmp_dir = Path(tempfile.mkdtemp(prefix="siwx_update_"))
+    try:
+        dest = tmp_dir / _asset_name(remote, plat)
+        if not validate.within(dest, tmp_dir):
+            return {"ok": False, "message": "产物落地路径越界，已拒绝安装"}
 
-    if progress:
-        progress(10, f"下载 v{ver}...")
-    if not _download_asset(remote, plat, dest):
-        return {"ok": False, "message": "下载失败，请检查网络"}
-    log.info("update", f"[run] 下载完成: {dest.name} ({dest.stat().st_size} 字节)")
+        if progress:
+            progress(10, f"下载 v{ver}...")
+        if not _download_asset(remote, plat, dest):
+            return {"ok": False, "message": "下载失败，请检查网络"}
+        log.info("update", f"[run] 下载完成: {dest.name} ({dest.stat().st_size} 字节)")
 
-    # 校验（审计 S1：哈希缺失时拒绝安装，不再静默跳过校验继续安装）
-    if progress:
-        progress(50, "校验 SHA-256...")
-    expected_sha = _get_asset_sha(remote, plat)
-    if not expected_sha:
-        dest.unlink(missing_ok=True)
-        return {"ok": False,
-                "message": "无法获取官方 SHA-256 校验值，已拒绝安装（防更新链投毒）"}
-    if not _verify_sha256(dest, expected_sha):
-        dest.unlink(missing_ok=True)
-        return {"ok": False, "message": "SHA-256 校验失败，文件可能损坏"}
-    log.info("update", f"[run] SHA-256 校验通过，进入安装: {plat}")
+        # 校验（审计 S1：哈希缺失时拒绝安装，不再静默跳过校验继续安装）
+        if progress:
+            progress(50, "校验 SHA-256...")
+        expected_sha = _get_asset_sha(remote, plat)
+        if not expected_sha:
+            return {"ok": False,
+                    "message": "无法获取官方 SHA-256 校验值，已拒绝安装（防更新链投毒）"}
+        if not _verify_sha256(dest, expected_sha):
+            return {"ok": False, "message": "SHA-256 校验失败，文件可能损坏"}
+        log.info("update", f"[run] SHA-256 校验通过，进入安装: {plat}")
 
-    # 安装
-    if progress:
-        progress(80, "安装新版本...")
-    if plat == "windows":
-        return _replace_windows_exe(dest, ver, expected_sha)
-    return _replace_macos_app(dest, ver)
+        # 安装
+        if progress:
+            progress(80, "安装新版本...")
+        if plat == "windows":
+            return _replace_windows_exe(dest, ver, expected_sha)
+        return _replace_macos_app(dest, ver)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ── Windows 安装 ───────────────────────────────────────────────

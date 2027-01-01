@@ -12,20 +12,22 @@
 - 高频逐条埋点可传 ring=False：只进文件轨，不进环形缓冲，
   防止大导出冲掉日志页早期关键记录（埋点越密丢得越快）。
 
-脱敏规则:
+脱敏规则（审计 A4：正则定义收口到 siwx/redaction.py 的注册表）:
 - 密钥: 64 位 / 32 位 hex → ****（先 64 后 32，避免长密钥被拆段残留）
-- wxid: wxid_xxx → wxid_*** (保留前缀)
+- wxid / gh_ 公众号 / 群 ID: 保留类型前缀（wxid_*** / gh_*** / ***@chatroom）
 - 数字消息 ID: local_id=/serverId= 后的纯数字 → ***（不做无差别数字脱敏）
-- 路径: 绝对路径 → 相对路径（含空格路径单列规则，保留末段）
-- 用户名: 保留首字符，其余脱敏
+- 手机号: 前 3 后 4（138****5678）
+- 邮箱: 本地部分留首字符 + 域名保留（a***@qq.com）
+- 路径: 绝对路径 → 末段（含空格路径单列规则；用户家目录本身替换为 <user>）
+- 账号键值: account=/chat=/ownerId=/username=/talker= 值保留前 4 字符 + ***
 """
-import hashlib
 import logging as _stdlib_logging
-import re
 import threading
 import time
+from collections import deque
 from enum import Enum
-from pathlib import Path
+
+from siwx.redaction import apply as _redact_apply
 
 
 class LogLevel(Enum):
@@ -36,9 +38,12 @@ class LogLevel(Enum):
 # 全局状态
 _lock = threading.Lock()
 _log_level = LogLevel.ROUGH  # 默认粗略模式
-_LOG_RING: list = []          # 环形缓冲（供日志页展示）
 _LOG_RING_MAX = 5000          # 详细模式保留更多
-_FILE_LOG: list = []          # 完整日志（供导出）
+# deque(maxlen=...) 淘汰 O(1)：旧 list 的 `del lst[:len-max]` 在 5 万条上限下
+# 每次追加都要搬移整个列表，长导出期间是 O(n) 热点。粗略模式的较小上限
+# （2000）由 _append 中的 popleft 追平。
+_LOG_RING: deque = deque(maxlen=5000)     # 环形缓冲（供日志页展示）
+_FILE_LOG: deque = deque(maxlen=50000)    # 完整日志（供导出）
 _FILE_LOG_MAX = 50000         # 最多保留 5 万条
 
 # 任务级关联 ID（审计差距 3）：任务轨与结构化轨靠它对账，跨线程用
@@ -67,6 +72,8 @@ def set_level(level: LogLevel):
     with _lock:
         _log_level = level
         _LOG_RING_MAX = 5000 if level == LogLevel.DETAILED else 2000
+        while len(_LOG_RING) > _LOG_RING_MAX:
+            _LOG_RING.popleft()
     info("log", f"日志模式切换为: {level.value}")
 
 
@@ -84,11 +91,9 @@ def _append(ts: int, level: str, module: str, msg: str, *, ring: bool = True):
     with _lock:
         if ring:
             _LOG_RING.append(entry)
-            if len(_LOG_RING) > _LOG_RING_MAX:
-                del _LOG_RING[:len(_LOG_RING) - _LOG_RING_MAX]
+            while len(_LOG_RING) > _LOG_RING_MAX:
+                _LOG_RING.popleft()
         _FILE_LOG.append(entry)
-        if len(_FILE_LOG) > _FILE_LOG_MAX:
-            del _FILE_LOG[:len(_FILE_LOG) - _FILE_LOG_MAX]
 
 
 def _bridge(level_name: str, module: str, msg: str):
@@ -98,7 +103,7 @@ def _bridge(level_name: str, module: str, msg: str):
     logging_setup，无 handler，静默跳过）。控制台通道已由 _cprint 承担，
     用 extra 标记让 logging_setup 的控制台 handler 丢弃，避免双份输出；
     RotatingFileHandler 保留标记记录 → 文件轨全量、控制台不重复。
-    rough/info 不桥接：任务轨 server._log 已覆盖文件通道，桥了只会刷屏。"""
+    rough/info 不桥接：任务轨 jobs._log 已覆盖文件通道，桥了只会刷屏。"""
     try:
         std = _stdlib_logging.getLogger("siwx")
         if not std.handlers:
@@ -176,7 +181,7 @@ def dual_log(task_log, module: str):
     提取/策略链只持有注入的任务回调（ctx["log"] / log=print），看不到本模块，
     插件策略更没有 logger 可用——双写必须发生在注入点，而不是策略内部。
     返回同签名闭包：任务轨原样转发（保留人类可读全文），结构化轨走 detailed
-    （受 Debug 开关控制，落盘前统一脱敏）。"""
+    （文件轨无条件记录、落盘前统一脱敏；Debug 开关仅控制环形缓冲/UI 展示）。"""
     def _write(msg) -> None:
         text = msg if isinstance(msg, str) else str(msg)
         try:
@@ -225,22 +230,28 @@ def error(module: str, msg: str):
 
 def get_logs(limit: int = 2000, detailed_only: bool = False,
              desensitize: bool = True) -> list:
-    """获取日志（供日志页展示）。默认脱敏：密钥/账号标识/路径不外泄。"""
+    """获取日志（供日志页展示）。默认脱敏：密钥/账号标识/路径不外泄。
+
+    先按 limit 切片、后脱敏：此前对整圈 5000 条逐条跑全部正则，再只返回
+    末尾 limit 条，轮询高频时白做了大量无用替换。"""
     with _lock:
         # 拷贝条目：ring 与文件缓冲共享同一批 list 对象，不能原地改
-        logs = [list(l) for l in _LOG_RING]
-    if detailed_only:
-        logs = [l for l in logs if l[1] == "DEBUG"]
+        if detailed_only:
+            logs = [list(l) for l in _LOG_RING if l[1] == "DEBUG"]
+        else:
+            logs = [list(l) for l in _LOG_RING]
+    if limit:
+        logs = logs[-limit:]
     if desensitize:
         for l in logs:
             l[3] = desensitize_msg(l[3])
-    return logs[-limit:]
+    return logs
 
 
 def export_logs(start_ts=None, end_ts=None, desensitize=True) -> str:
     """导出日志为文本，支持时间范围和脱敏。"""
     with _lock:
-        logs = list(_FILE_LOG)
+        logs = [list(l) for l in _FILE_LOG]
 
     # 时间范围过滤
     if start_ts:
@@ -260,75 +271,11 @@ def export_logs(start_ts=None, end_ts=None, desensitize=True) -> str:
 
 
 # ── 脱敏规则 ──────────────────────────────────────────────────
-
-# 匹配 64 位 hex 密钥
-_KEY_RE = re.compile(r"[0-9a-fA-F]{64}")
-# 匹配 32 位 hex（md5 / 半截 token）。必须在 64 位规则之后应用：64 位先被
-# 替换成 "****"，否则 32 位规则会把一个 64 位密钥拆成两段残留
-# （"****" + 剩余 32 位仍可反查）。
-_KEY32_RE = re.compile(r"[0-9a-fA-F]{32}")
-# 匹配 wxid_xxx
-_WXID_RE = re.compile(r"wxid_[a-zA-Z0-9_\-]+")
-# 匹配 gh_xxx (公众号)
-_GH_RE = re.compile(r"gh_[a-zA-Z0-9_\-]+")
-# 匹配 @chatroom
-_CHATROOM_RE = re.compile(r"\d+@chatroom")
-# 纯数字消息 ID：只按 `键=值` / `键: 值` 形式匹配。不做无差别数字脱敏——
-# 日志里的耗时/时间戳/计数必须保留，否则排障文本直接失真。
-_ID_KV_RE = re.compile(
-    r"\b((?:server|local)_?id)\s*([=:])\s*(\d+)", re.IGNORECASE)
-# 匹配绝对路径 (Windows/Mac)。审计 §7.7：原规则 `[/][^\s]+` 会把 `17/5684`、
-# `img=3/5` 这类比率/分数当路径匹配，脱敏后输出损坏文本（175684）。
-# 收紧为带明确锚点的形式：盘符 / UNC / ~/ / 常见 POSIX 绝对根。
-# P3-23：真实路径常含空格（C:\Program Files (x86)、C:\Users\John Doe、
-# ~/Library/Application Support）。这类路径没有"以空格为界"的可靠判据，
-# 因此单列一条"敏感前缀 + 允许空格"的规则：惰性匹配到下一个 "键=值"、
-# 引号/标点或行尾为止，只保留末段。普通无空格路径仍走下面的老规则，
-# 比率/分数继续不受影响。
-_PATH_SPACE_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/](?:Program Files(?: \(x86\))?|Users|ProgramData|Windows)"
-    r"|/Users/|~/Library/Application Support/|~/Library/)"
-    r"[^<>\"|*\r\n]*?"
-    r"(?=\s+\w+=|[\"'<>|,;)]|$)"
-)
-_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/][^\s]+"                      # Windows 盘符路径
-    r"|\\\\[^\s]+"                                  # UNC 路径
-    r"|~/[^\s]+"                                    # 用户目录简写
-    r"|/(?:Users|home|tmp|var|etc|private|opt|usr|Applications|System|Library)/[^\s]+)"
-)
-# 匹配键值对形式的账号标识：account=/chat=/ownerId=/username=/talker= 后的值，
-# 覆盖 wxid_/gh_ 之外的自定义微信号（如 wxalias_xxx）
-_ACCOUNT_KV_RE = re.compile(r"\b(account|chat|ownerId|username|talker)=([^\s'\"&,;]+)")
-
-
-def _last_segment(path: str) -> str:
-    """路径 → 末段（同时兼容 \\ 与 / 分隔；尾随标点/空白不并进末段）。"""
-    return re.split(r"[\\/]", path.rstrip())[-1]
+# 审计 A4：正则与替换语义已整体迁往 siwx/redaction.py 的 PATTERNS 注册表
+# （logger 改写 / privacy_scan 检测共用同一份模式定义），此处只保留改写
+# 行为的调用点，函数签名与幂等行为不变。
 
 
 def desensitize_msg(msg: str) -> str:
-    """脱敏单条日志消息。"""
-    # 密钥 → ****（先 64 位，再 32 位；含空格路径规则先于通用路径规则）
-    msg = _KEY_RE.sub("****", msg)
-    msg = _KEY32_RE.sub("****", msg)
-    # wxid → wxid_*** (保留前缀)
-    msg = _WXID_RE.sub(lambda m: m.group()[:5] + "***", msg)
-    # gh_ → gh_***
-    msg = _GH_RE.sub(lambda m: m.group()[:3] + "***", msg)
-    # @chatroom → ***@chatroom
-    msg = _CHATROOM_RE.sub("***@chatroom", msg)
-    # local_id=123456789 / serverId: 987654321 → 值置 ***（键与分隔符保留）
-    msg = _ID_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", msg)
-    # 含空格路径 → 仅保留末段（必须先于下面的无空格规则，否则会被截在空格处）
-    msg = _PATH_SPACE_RE.sub(lambda m: _last_segment(m.group()), msg)
-    # 路径 → 仅保留末段
-    msg = _PATH_RE.sub(lambda m: _last_segment(m.group()), msg)
-    # 键值对形式的账号标识 → 保留前 4 字符 + ***（wxid/gh/chatroom 已被上面
-    # 的规则遮盖，值里含 *** 的跳过，保证重复脱敏幂等）
-    def _mask_kv(m):
-        v = m.group(2)
-        if "***" in v or len(v) <= 4:
-            return m.group()
-        return f"{m.group(1)}={v[:4]}***"
-    return _ACCOUNT_KV_RE.sub(_mask_kv, msg)
+    """脱敏单条日志消息（规则清单见 siwx/redaction.py 的 PATTERNS）。"""
+    return _redact_apply(msg)

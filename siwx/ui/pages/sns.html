@@ -21,8 +21,8 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       </span>
       <input v-model.trim="kwInput" placeholder="搜索朋友圈内容、标题、歌手、视频号…">
-      <button v-show="kwInput" class="sns-search-clear" title="清除"
-              @click="clearKeyword">✕</button>
+      <button v-show="kwInput" class="sns-search-clear" title="清除" aria-label="清除搜索"
+              @click="clearKeyword"><svg class="sx-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
     <div class="sns-chips">
       <button class="sns-chip" data-pop="range" :class="{ on: !!rangeOn }" aria-haspopup="true"
@@ -54,7 +54,7 @@
     <!-- 三个浮层挂在筛选栏内：以 .sns-bar 为定位基准，chips 换行也不再错位 -->
     <div class="sns-pop sns-pop-range" v-show="pops.range">
       <div class="sns-pop-head"><b>选择时间范围</b>
-        <button class="sns-pop-close" title="关闭" @click="pops.range = false">✕</button></div>
+        <button class="sns-pop-close" title="关闭" @click="pops.range = false"><svg class="sx-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
       <div class="sns-quick">
         <button v-for="q in quickRanges" :key="q.key"
                 :class="{ on: rangeKey === q.key }"
@@ -95,7 +95,7 @@
 
     <div class="sns-pop sns-pop-user" v-show="pops.user">
       <div class="sns-pop-head"><b>选择发布者</b>
-        <button class="sns-pop-close" title="关闭" @click="pops.user = false">✕</button></div>
+        <button class="sns-pop-close" title="关闭" @click="pops.user = false"><svg class="sx-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
       <div class="sns-user-tools">
         <div class="sns-search sns-search-sm">
           <span class="sns-search-icon" aria-hidden="true">
@@ -132,7 +132,7 @@
 
     <div class="sns-pop sns-pop-export" v-show="pops.export">
       <div class="sns-pop-head"><b>导出朋友圈</b>
-        <button class="sns-pop-close" title="关闭" @click="pops.export = false">✕</button></div>
+        <button class="sns-pop-close" title="关闭" @click="pops.export = false"><svg class="sx-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
       <div class="sns-export">
         <sx-dd v-model="exportFmt" :options="fmtOptions" label="导出格式"></sx-dd>
         <label class="f-chk"><input type="checkbox" v-model="exportMedia"> 同时下载媒体（较慢）</label>
@@ -141,6 +141,8 @@
                  title="媒体下载并发数（1-16，默认 5）">
         </label>
         <button class="sns-btn-primary" :disabled="exportState === 'running'" @click="doExport">导出</button>
+        <button class="sns-btn-ghost" v-if="exportState === 'running'" type="button"
+                :disabled="exportCancelling" @click="cancelExport">{{ exportCancelling ? '正在取消…' : '取消' }}</button>
       </div>
       <div class="sns-export-tip">{{ exportScopeText }}</div>
       <span class="sns-export-msg" v-if="exportState === 'running'">导出中… {{ exportProgress }}</span>
@@ -148,11 +150,11 @@
         没有符合条件的动态（不生成文件）
       </span>
       <span class="sns-export-msg" v-else-if="exportState === 'ok' && exportResult">
-        ✓ 已导出 {{ exportResult.count }} 条{{ exportExtra }} ·
+        <svg class="sx-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg> 已导出 {{ exportResult.count }} 条{{ exportExtra }} ·
         <a :href="'/api/sns/export/download?path=' + encodeURIComponent(exportResult.file || '')">下载</a> ·
         <a href="#" @click.prevent="openExportDir">打开目录</a>
       </span>
-      <span class="sns-export-msg" v-else-if="exportState === 'error'">✗ {{ exportError }}</span>
+      <span class="sns-export-msg" v-else-if="exportState === 'error'"><svg class="sx-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg> {{ exportError }}</span>
     </div>
   </div>
 
@@ -166,15 +168,13 @@
     </template>
   </div>
   <!-- 无限滚动：滚动接近底部自动加载，按钮仅作为兜底点击入口 -->
-  <button class="sns-more" v-show="hasMore && !loading" @click="loadMore">加载更多</button>
-  <button class="sns-more" v-show="hasMore && loading" disabled>加载中…</button>
+  <button class="sns-more" v-show="hasMore" :disabled="loading" @click="loadMore">{{ loading ? '加载中…' : '加载更多' }}</button>
 
-  <div class="sns-modal" v-show="modal.visible">
-    <div class="sns-modal-mask" @click="closeModal"></div>
-    <div class="sns-modal-box" role="dialog" aria-modal="true" aria-label="动态详情">
+  <dialog ref="detailDlg" class="sns-modal" closedby="any" aria-label="动态详情" @close="closeModal">
+    <div class="sns-modal-box">
       <div class="sns-modal-head">
         <span>动态详情</span>
-        <button class="sns-icon-btn" title="关闭" @click="closeModal">✕</button>
+        <button class="sns-icon-btn" title="关闭" aria-label="关闭" @click="closeModal"><svg class="sx-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
       </div>
       <div class="sns-modal-body">
         <div v-if="modal.error" class="sns-empty">加载失败：{{ modal.error }}</div>
@@ -182,19 +182,5 @@
         <div v-else class="sns-loading">加载中…</div>
       </div>
     </div>
-  </div>
-
-  <!-- 灯箱：前后翻页 + 键盘 ←/→ + 计数 -->
-  <div class="sns-lightbox" v-show="lightbox.visible" @click="lightbox.visible = false">
-    <video v-if="lightbox.video" :src="lightbox.src" controls autoplay loop muted playsinline
-           @click.stop></video>
-    <img v-else :src="lightbox.src" alt="朋友圈图片 大图预览" @click.stop>
-    <template v-if="lightbox.items.length > 1">
-      <button class="sns-lb-nav sns-lb-prev" title="上一张（←）" aria-label="上一张"
-              @click.stop="lbStep(-1)">‹</button>
-      <button class="sns-lb-nav sns-lb-next" title="下一张（→）" aria-label="下一张"
-              @click.stop="lbStep(1)">›</button>
-      <span class="sns-lb-count" @click.stop>{{ lightbox.index + 1 }} / {{ lightbox.items.length }}</span>
-    </template>
-  </div>
+  </dialog>
 </div>

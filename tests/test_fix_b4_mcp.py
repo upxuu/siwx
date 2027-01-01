@@ -1,7 +1,7 @@
-"""P2-21 MCP 6 个聊天工具 + /api/job/cancel 端点级测试（批次 4）。
+"""P2-21 MCP 6 个聊天工具契约测试（批次 4）。
 
-工具返回 JSON 字符串，形状（字段名/计数/scope）此前无任何测试钉住；
-取消端点的 200/409 与 cancelled 透传同样只在前端假数据上验证过。
+工具返回 JSON 字符串，形状（字段名/计数/scope）此前无任何测试钉住。
+注：`/api/job/cancel` 端点级测试见 `test_fix_b3_logs.py` 与 `test_fix_b2_security.py`。
 
 全部使用 tests.fixtures 的合成账号（make_account，落 SIWX_ROOT/output，
 即 paths.out_root()）与 IsolatedRootCase 临时根，不联网、不读真实库。
@@ -18,8 +18,8 @@ KEYWORD = "第 2 条消息"          # 合成消息正文，仅一条命中
 
 
 def make_account(*args, **kwargs):
-    """复用 test_regressions 的合成产物构造器（延迟导入，避免收集期副作用）。"""
-    from tests.test_regressions import make_account as impl
+    """复用 _reg_helpers 的合成产物构造器（延迟导入，避免收集期副作用）。"""
+    from tests._reg_helpers import make_account as impl
     return impl(*args, **kwargs)
 
 
@@ -125,63 +125,6 @@ class TestMcpChatTools(_McpCase):
         self.assertEqual(exported["session"]["wxid"], self.chat)
         self.assertTrue(any(KEYWORD in (m.get("content") or "")
                             for m in exported["messages"]))
-
-
-class TestJobCancelEndpoint(IsolatedRootCase):
-    """取消语义：200 且 cancelling=true；无任务 409；report.cancelled 透传。"""
-
-    def setUp(self):
-        super().setUp()
-        from siwx import server
-        self.server = server
-        self.client = server.app.test_client()
-        self._saved_job = dict(server._job)
-        self._saved_event = server._cancel_event.is_set()
-        server._cancel_event.clear()
-        p = mock.patch.object(server, "_log")   # 不往日志轨写测试内容
-        self._log_mock = p.start()
-        self.addCleanup(p.stop)
-
-    def tearDown(self):
-        self.server._job.clear()
-        self.server._job.update(self._saved_job)
-        if self._saved_event:
-            self.server._cancel_event.set()
-        else:
-            self.server._cancel_event.clear()
-        super().tearDown()
-
-    def _set_job(self, running, mode=None, report=None):
-        self.server._job.update({
-            "running": running, "mode": mode, "done": not running,
-            "ok": False, "logs": [], "report": report, "error": None,
-            "progress": {"pct": 0, "msg": ""},
-        })
-
-    def test_no_running_job_returns_409(self):
-        self._set_job(False)
-        r = self.client.post("/api/job/cancel", json={})
-        self.assertEqual(r.status_code, 409)
-        self.assertFalse(r.get_json()["cancelling"])
-        self.assertFalse(self.server._cancel_event.is_set())
-
-    def test_running_job_accepts_cancel_and_report_passthrough(self):
-        self._set_job(True, mode="export")
-        r = self.client.post("/api/job/cancel", json={"mode": "export"})
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.get_json()["cancelling"])
-        self.assertTrue(self.server._cancel_event.is_set())
-
-        # 任务线程收尾后写 cancelled 报告：GET /api/job 必须原样透传
-        with self.server._lock:
-            self.server._job.update({
-                "running": False, "done": True, "ok": True,
-                "report": {"cancelled": True, "exported": 1},
-            })
-        job = self.client.get("/api/job").get_json()
-        self.assertIsNotNone(job["report"])
-        self.assertIs(job["report"]["cancelled"], True)
-        self.assertEqual(job["report"]["exported"], 1)
 
 
 if __name__ == "__main__":

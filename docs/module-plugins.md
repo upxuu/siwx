@@ -354,7 +354,7 @@ ex.shutdown(wait=False)                    # ← 不能 wait=True
 
 ## 测试
 
-`tests/test_plugins.py`（103 个用例）覆盖：
+`tests/test_plugins.py`（95 个用例）覆盖：
 
 - 契约解析：字符串函数名、页面字段、主题两种形态、蓝图工厂、
   重名去重、`api_version` 校验、坏 hook 不连坐

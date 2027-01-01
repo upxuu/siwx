@@ -19,6 +19,7 @@ from siwx import paths
 from siwx import sns
 from siwx import sns_cdn
 from siwx import validate
+from siwx.db_utils import open_readonly_db
 
 bp = Blueprint("sns_api", __name__, url_prefix="/api/sns")
 _ACCOUNT_RE = validate.ACCOUNT_RE
@@ -77,55 +78,16 @@ def _ts_arg(name: str, end: bool = False):
     return ts
 
 
+def _self_aliases(username: str, account: str) -> list:
+    """复用 chat_store._self_avatar_aliases，保持与头像查询同源。"""
+    from siwx import chat_store
+    return chat_store._self_avatar_aliases(username, account)
+
+
 def _avatar_usernames(acc_dir: Path | None, usernames) -> set:
-    """批量查 head_image.db，返回**确实有头像**的 username 集合。
-
-    为什么不让前端逐个头像请求：113 位发布者会有 24 个 404（本机实测覆盖率 89/113），
-    既慢又在控制台刷错误。用户名与聊天一致，前端命中后才去取 `/api/chat/avatar`。
-    """
-    if acc_dir is None or not usernames:
-        return set()
-    db = acc_dir / "head_image" / "head_image.db"
-    if not db.is_file():
-        return set()
-    wanted = [u for u in usernames if u]
-    found = set()
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            for i in range(0, len(wanted), 400):
-                chunk = wanted[i:i + 400]
-                marks = ",".join("?" * len(chunk))
-                for (u,) in con.execute(
-                        f"SELECT username FROM head_image WHERE username IN ({marks})", chunk):
-                    if u:
-                        found.add(u)
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        log.detailed("sns", f"[avatar] head_image.db 批量查询失败 db={db.name}: {e}")
-        return set()
-    # 自己的头像：SNS 里的 user_name 通常是原始 wxid，但输出目录名可能是 wxid_xxx_6409
-    for u in wanted:
-        if u in found:
-            continue
-        for cand in _self_aliases(u, acc_dir.name):
-            if cand in found:
-                found.add(u)
-                break
-    return found
-
-
-def _self_aliases(username: str, account: str):
-    """本人 wxid 的候选写法（与 api_chat.avatar 的回退逻辑保持一致）。"""
-    from siwx import media
-    out = []
-    if username == account:
-        clean = media.clean_wxid(account)
-        out.append(clean)
-        if "_" in account:
-            out.append(account.rsplit("_", 1)[0])
-    return out
+    """复用 chat_store.avatar_usernames，避免 SNS 与聊天会话各写一套查询逻辑。"""
+    from siwx import chat_store
+    return chat_store.avatar_usernames(acc_dir, usernames)
 
 
 @bp.get("/accounts")
@@ -144,7 +106,7 @@ def accounts():
                     log.warn("sns", f"[accounts] {d.name} 统计失败，伪装 0 条: "
                                     f"{type(e).__name__}: {e}")
                     out.append({"wxid": d.name, "count": 0})
-    return jsonify({"accounts": out})
+    return jsonify({"accounts": out, "cdn_hosts": list(sns_cdn._CDN_SUFFIXES)})
 
 
 @bp.get("/timeline")
@@ -162,9 +124,8 @@ def timeline():
     user = (request.args.get("username") or "").strip()
     start_ts, end_ts = _ts_arg("start"), _ts_arg("end", end=True)
     rows = []
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    con.text_factory = bytes
-    try:
+    with open_readonly_db(db) as con:
+        con.text_factory = bytes
         # 发布者过滤下推到 SQL（user_name 列），否则「取 N 条候选再过滤」
         # 会让冷门好友每页只剩几条，用户要翻很多页。关键词仍需解析 XML。
         where, args = [], []
@@ -233,8 +194,6 @@ def timeline():
             rows.append(feed)
             if len(rows) >= limit:
                 break
-    finally:
-        con.close()
     # 游标语义：
     # * 命中达到 limit：next_before_tid 取最后一条**命中**（与旧行为一致）；
     # * 关键词命中不足但已扫满上限：has_more=true、truncated=true，
@@ -271,12 +230,9 @@ def detail():
         tid = int(request.args.get("tid", ""))
     except ValueError:
         return jsonify({"error": "tid 无效"}), 400
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    con.text_factory = bytes
-    try:
+    with open_readonly_db(db) as con:
+        con.text_factory = bytes
         row = con.execute("SELECT tid,user_name,content FROM SnsTimeLine WHERE tid=?", (tid,)).fetchone()
-    finally:
-        con.close()
     if not row:
         return jsonify({"error": "动态不存在"}), 404
     feed = sns.parse_timeline(row[2])
@@ -376,7 +332,7 @@ def friends():
     acc_dir = _account_dir(account)
     if request.args.get("names", "1") != "0" and acc_dir:
         try:
-            from siwx.api_chat import _contact_names
+            from siwx.chat_store import _contact_names
             names = _contact_names(acc_dir)
             for r in rows:
                 r["display"] = names.get(r["username"]) or r["username"]
@@ -414,52 +370,88 @@ def export():
     同步返回会一直占住 HTTP 请求，且无法展示进度、无法与其它任务互斥。
     """
     from siwx import sns_export
-    from siwx import server as _server
+    from siwx import jobs as _jobs
 
-    data = request.get_json(silent=True) or {}
-    account = str(data.get("account") or "")
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    elif not isinstance(data, dict):
+        return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+    account = data.get("account") or ""
+    if not isinstance(account, str):
+        return jsonify({"error": "account 必须为字符串"}), 400
     db = _sns_db(account)
     if db is None:
         return jsonify({"error": "账号或朋友圈数据库不存在"}), 404
 
-    fmt = str(data.get("format") or "json")
-    if fmt not in sns_export.FORMATS:
+    fmt = data.get("format") or "json"
+    if not isinstance(fmt, str) or fmt not in sns_export.FORMATS:
         return jsonify({"error": f"不支持的格式: {fmt}"}), 400
+
+    # 严格参数校验：usernames 必须 list[str]，limit 必须正整数，开关字段必须布尔
+    raw_users = data.get("usernames")
+    if raw_users is not None:
+        if (not isinstance(raw_users, list)
+                or not all(isinstance(u, str) for u in raw_users)):
+            return jsonify({"error": "usernames 必须为字符串数组"}), 400
+        raw_users = raw_users or None
+    raw_username = data.get("username")
+    if raw_username is not None and not isinstance(raw_username, str):
+        return jsonify({"error": "username 必须为字符串"}), 400
+
+    for key in ("media", "images", "videos", "livephotos"):
+        if key in data and data[key] is not None and not isinstance(data[key], bool):
+            return jsonify({"error": f"{key} 必须为布尔值"}), 400
+
+    raw_limit = data.get("limit")
+    if raw_limit not in (None, ""):
+        if (isinstance(raw_limit, bool) or not isinstance(raw_limit, int)
+                or raw_limit <= 0):
+            return jsonify({"error": "limit 必须为正整数"}), 400
+        limit_val = raw_limit
+    else:
+        limit_val = None
 
     def _int_arg(key):
         v = data.get(key)
-        try:
-            return int(v) if v not in (None, "") else None
-        except (TypeError, ValueError):
+        if v in (None, ""):
             return None
+        if isinstance(v, bool) or not isinstance(v, int):
+            return None
+        return v
 
     opts = {
         "account": account,
         "format": fmt,
-        "media": bool(data.get("media")),
-        "images": bool(data.get("images", True)),
-        "videos": bool(data.get("videos", True)),
-        "livephotos": bool(data.get("livephotos", True)),
+        "media": bool(data.get("media")) if data.get("media") is not None else False,
+        "images": bool(data.get("images", True)) if data.get("images") is not None else True,
+        "videos": bool(data.get("videos", True)) if data.get("videos") is not None else True,
+        "livephotos": (bool(data.get("livephotos", True))
+                       if data.get("livephotos") is not None else True),
         "concurrency": sns_export.clamp_concurrency(data.get("concurrency")),
         "keyword": str(data.get("keyword") or "").strip() or None,
-        "username": str(data.get("username") or "").strip() or None,
-        "usernames": data.get("usernames") or None,
+        "username": (raw_username or "").strip() or None,
+        "usernames": raw_users,
         "start": _int_arg("start"),
         "end": _int_arg("end"),
-        "limit": _int_arg("limit"),
+        "limit": limit_val,
     }
 
-    with _server._lock:
-        if _server._job["running"]:
-            log.warn("sns", f"[export] 任务被拒绝: 已有任务在运行 account={account}")
-            return jsonify({"error": "已有任务在运行"}), 409
-        _server._job.update({"running": True, "mode": "sns_export", "done": False,
-                             "ok": False, "logs": [], "report": None})
-    threading.Thread(
-        target=_server._run_job,
-        args=("sns_export", None, None, False, None, opts),
-        daemon=True).start()
-    return jsonify({"started": True})
+    jid, busy = _jobs.try_acquire_job("sns_export")
+    if jid is None:
+        log.warn("sns", f"[export] 任务被拒绝: 已有任务在运行 account={account} busy={busy}")
+        label = _jobs._JOB_MODE_LABELS.get(busy, busy) if busy else ""
+        return jsonify({"error": f"已有任务在运行（{label}），请等它完成后再试"
+                                 if label else "已有任务在运行"}), 409
+    try:
+        threading.Thread(
+            target=_jobs._run_job,
+            args=("sns_export", None, None, False, None, opts, jid),
+            daemon=True).start()
+    except Exception as e:
+        _jobs.abort_job_start("sns_export", f"{type(e).__name__}: {e}")
+        return jsonify({"error": "导出任务启动失败"}), 500
+    return jsonify({"started": True, "jid": jid})
 
 
 @bp.get("/export/download")
@@ -523,6 +515,18 @@ def media():
         return jsonify({"error": result["error"], "status": result["status"],
                         "reason": result.get("reason"),
                         "hosts_tried": result.get("hosts_tried")}), result["status"] or 502
+    if result.get("file"):
+        # 审计 D2：超过 MEDIA_INLINE_MAX_BYTES 的大文件不整包 Response——
+        # 整包会把文件按在内存里直到客户端传完。与上方缓存命中的视频路径
+        # 合流，走 send_file(conditional=True) 流式发送（支持 Range/206）。
+        from flask import send_file
+        resp = send_file(result["file"],
+                         mimetype=result["mime"] or "application/octet-stream",
+                         conditional=True)
+        resp.headers["X-SIWX-SNS-Encrypted"] = "1" if result["encrypted"] else "0"
+        resp.headers["X-SIWX-SNS-Cached"] = "0"
+        resp.headers["Cache-Control"] = "private, max-age=86400"
+        return resp
     data = sns_cdn.strip_wechat_tail(result["data"])
     return Response(data, mimetype=result["mime"], headers={
         "X-SIWX-SNS-Encrypted": "1" if result["encrypted"] else "0",

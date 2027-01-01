@@ -25,12 +25,15 @@ from pathlib import Path
 from siwx import logger as log
 from siwx import paths as _paths
 from siwx import validate
+from siwx.db_utils import connect_readonly, open_readonly_db
+from siwx.session_classify import SYSTEM_USERNAMES as _SYSTEM_CHATS
+from siwx.session_classify import is_private_chat as _is_private_chat_shared
 
 
 # SQLite 的 `local_type` 是带标志位的整数，低 16 位才是真实类型。
 _TYPE_MASK = 0xFFFF
 
-# 类型中文名（与 api_chat.TYPE_NAMES 保持一致，此处独立定义避免循环导入）
+# 类型中文名（与 chat_parse.TYPE_NAMES 保持一致，此处独立定义避免循环导入）
 TYPE_LABELS = {
     1: "文本",
     3: "图片",
@@ -52,11 +55,7 @@ TYPE_LABELS = {
 # 公众号（gh_）/ openim / 服务号是单向推送，都不算"和谁聊得多"。
 _GROUP_SUFFIX = "@chatroom"
 _OFFICIAL_PREFIX = "gh_"
-# 系统会话：不是真实联系人，排除在排行之外
-_SYSTEM_CHATS = {"filehelper", "newsapp", "fmessage", "weibo", "qqmail",
-                 "floatbottle", "medianote", "tmessage", "qmessage",
-                 "officialaccounts", "notification_messages", "exmail_tool",
-                 "notifymessage", "masssendapp", "blogapp", "helper_entry"}
+# 系统会话名单来自 siwx.session_classify（与聊天页/导出页/MCP 共用）
 
 # 图表用的类型分组（把长尾类型归并，避免图例过长）
 TYPE_GROUPS = [
@@ -75,10 +74,11 @@ _CACHE_LOCK = threading.Lock()
 _MEM_CACHE: dict = {}
 _CONTACT_NAME_CACHE: dict = {}   # {(path, mode, key): (file_sig, value)}
 
-_CACHE_VERSION = 4      # 统计口径变更时递增，使旧缓存自动失效
+_CACHE_VERSION = 5      # 统计口径变更时递增，使旧缓存自动失效
                         # v3: 增加 by_day，使自定义时间范围真正过滤全页指标
                         # v4: 会话数按表名去重（修 2.39× 虚高）；by_day 增加
                         #     sessions，使日期筛选下的会话数不再是全账号常量
+                        # v5: 私聊判定改用共享分类器（biz_info / local_type / openim）
 
 
 def _out_root() -> Path:
@@ -166,12 +166,13 @@ def _scan_shard(db: Path, flags: dict = None) -> dict:
     """
     out = {"total": 0, "type_counts": {}, "by_month": {}, "by_hour": [0] * 24,
            "by_weekday": [0] * 7, "by_sender": {}, "by_chat": {},
-           "by_day": {}, "ts_min": 0, "ts_max": 0}
+           "by_day": {}, "ts_min": 0, "ts_max": 0, "partial": False}
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = connect_readonly(db, pragmas=False)
     except sqlite3.Error as e:
         # 分片打不开 → 统计总量无声偏低（数据完整性）
         log.warn("stats", f"分片打开失败: {db.name}: {e}（结果可能不完整）")
+        out["partial"] = True
         return out
     try:
         tables = _shard_tables(conn)
@@ -187,6 +188,7 @@ def _scan_shard(db: Path, flags: dict = None) -> dict:
                     own.setdefault("Msg_" + hashlib.md5(un.encode()).hexdigest(), un)
         except sqlite3.Error as e:
             # 失败 → 该分片的私聊排行降级为空（排行里少数据）
+            out["partial"] = True
             log.detailed("stats", f"Name2Id 读取失败 db={db.name}: {e}"
                                   f"（私聊排行降级）")
 
@@ -196,8 +198,13 @@ def _scan_shard(db: Path, flags: dict = None) -> dict:
         parts = []
         for t in tables:
             un = own.get(t)
-            vf, al = flags.get(un, (0, "")) if un else (0, "")
-            cid = un if (un and _is_private_chat(un, vf, al)) else ""
+            info = flags.get(un, (0, "", None, False)) if un else (0, "", None, False)
+            if len(info) == 2:
+                vf, al = info
+                lt, in_biz = None, False
+            else:
+                vf, al, lt, in_biz = info
+            cid = un if (un and _is_private_chat(un, vf, al, lt, in_biz)) else ""
             parts.append(f"SELECT create_time, local_type, real_sender_id, "
                          f"{_sql_lit(cid)} AS cid, {_sql_lit(t)} AS tbl FROM [{t}]")
         union = " UNION ALL ".join(parts)
@@ -216,6 +223,7 @@ def _scan_shard(db: Path, flags: dict = None) -> dict:
                 f"FROM ({union}) WHERE create_time > 0")
         except sqlite3.Error as e:
             log.warn("stats", f"分片聚合建表失败: {db.name}: {e}（结果可能不完整）")
+            out["partial"] = True
             return out
 
         # 主聚合：一趟 GROUP BY 同时喂给全局类型/月/小时/星期和日级桶。
@@ -270,6 +278,7 @@ def _scan_shard(db: Path, flags: dict = None) -> dict:
         conn.execute("DROP TABLE _siwx_s")
     except sqlite3.Error as e:
         # 主聚合兜底：空分片（total=0）失败可能是真的没数据，不 warn 防误报
+        out["partial"] = True
         if out["total"]:
             log.warn("stats", f"分片聚合中断: {db.name}: {e}（结果可能不完整）")
         else:
@@ -306,6 +315,7 @@ def _merge_scans(results: list) -> dict:
     by_chat: dict = {}
     by_day: dict = {}
     ts_min = ts_max = 0
+    partial = False
     # 日级会话集合以「会话编号」落盘：直接存 Msg_<md5> 表名会让 126 万条消息的
     # 账号缓存从 1.8MB 涨到 5.4MB，编号化后回到百 KB 量级（编号只在本次合并内有意义）。
     tbl_ids: dict = {}
@@ -315,6 +325,8 @@ def _merge_scans(results: list) -> dict:
                 if tbl not in tbl_ids:
                     tbl_ids[tbl] = len(tbl_ids)
     for r in results:
+        if r.get("partial"):
+            partial = True
         total += r["total"]
         _merge_type_counts(type_counts, r["type_counts"])
         for k, v in r["by_month"].items():
@@ -353,7 +365,7 @@ def _merge_scans(results: list) -> dict:
     return {"total": total, "type_counts": type_counts, "by_month": by_month,
             "by_hour": by_hour, "by_weekday": by_weekday, "by_sender": by_sender,
             "by_chat": by_chat, "by_day": dict(sorted(by_day.items())),
-            "ts_min": ts_min, "ts_max": ts_max}
+            "ts_min": ts_min, "ts_max": ts_max, "partial": partial}
 
 
 def _scan(account: str, log=None) -> dict:
@@ -408,6 +420,8 @@ def _scan(account: str, log=None) -> dict:
         "top_senders": top_senders,
         # 会话数：统计里有消息的 Msg_ 表数量
         "chat_count": len(_chat_tables(account)),
+        # 任一分片失败/降级 → 结果不完整：调用方据此不写缓存并向上标记
+        "partial": bool(agg.get("partial")),
     }
 
 
@@ -420,15 +434,10 @@ def _chat_tables(account: str) -> list:
     out = set()
     for db in sorted(_msg_dir(account).glob("*.db")):
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        except sqlite3.Error:
-            continue
-        try:
-            out.update(_shard_tables(conn))
+            with open_readonly_db(db) as conn:
+                out.update(_shard_tables(conn))
         except sqlite3.Error:
             pass
-        finally:
-            conn.close()
     return sorted(out)
 
 
@@ -437,33 +446,28 @@ def _empty_stats(account: str, shards: int) -> dict:
             "generated_at": int(time.time()), "shards": shards, "total": 0,
             "ts_min": 0, "ts_max": 0, "type_counts": {}, "by_month": {},
             "by_day": {}, "by_hour": [0] * 24, "by_weekday": [0] * 7,
-            "by_chat": {}, "top_senders": [], "chat_count": 0}
+            "by_chat": {}, "top_senders": [], "chat_count": 0,
+            "partial": False}
 
 
-def _is_private_chat(username: str, verify_flag: int = 0, alias: str = "") -> bool:
+def _is_private_chat(username: str, verify_flag: int = 0, alias: str = "",
+                     local_type=None, in_biz: bool = False) -> bool:
     """判断某个会话是否为「私聊」。
 
-    排除几类非私聊（全部基于会话 username 与少量联系人字段）：
-
+    与聊天页/导出页共用 siwx.session_classify 的规则：
     - 群聊：`xxx@chatroom`
-    - 官方通道：username 带 `@`（`@openim` 企业微信 / `@weclaw` 机器人 /
-      `@hardcode` 内部账号），它们不是真人
-    - 公众号：`gh_` 前缀；或 `verify_flag` 非 0 且带 alias 的（微信 4.x 里
-      未走 `gh_` 前缀的新闻/媒体号，例如「中央广电总台中国之声」，
-      username 是 `zhongguozhisheng5538`，靠这一条兜住）
-    - 系统会话：文件传输助手、微信团队等
+    - 企微/客服/机器人：`@openim` / `@kefu.openim` / `@weclaw`
+    - 公众号：gh_ 前缀、contact.db::biz_info 注册表、local_type=4、
+      或 verify_flag+alias 兜底
+    - 系统会话：文件传输助手、服务通知等
+    - 非好友/群成员：contact.local_type=3
     """
-    un = (username or "").strip()
-    if not un or "@" in un:
+    if "@" in (username or ""):
         return False
-    if un.startswith(_OFFICIAL_PREFIX):
-        return False
-    if un.lower() in _SYSTEM_CHATS:
-        return False
-    # 未带 gh_ 前缀的公众号：有认证标记 + 有对外 alias
-    if verify_flag and (alias or "").strip():
-        return False
-    return True
+    return _is_private_chat_shared(
+        username, verify_flag=verify_flag, alias=alias,
+        local_type=local_type, in_biz=in_biz,
+    )
 
 
 def _file_sig(p: Path):
@@ -476,7 +480,11 @@ def _file_sig(p: Path):
 
 
 def _contact_flags(account: str) -> dict:
-    """username → (verify_flag, alias)，用于识别没走 gh_ 前缀的公众号。"""
+    """username → (verify_flag, alias, local_type, in_biz)。
+
+    供共享分类器判定公众号/非好友/企微等；旧 schema 缺列或没有 biz_info
+    表时逐级降级，不影响统计主流程。
+    """
     acc = _acc_dir(account)
     p = (acc / "contact" / "contact.db") if acc else (_out_root() / "__invalid_account__")
     sig = _file_sig(p)
@@ -489,23 +497,44 @@ def _contact_flags(account: str) -> dict:
             return hit[1]
 
     out: dict = {}
+    biz: set = set()
     try:
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        with open_readonly_db(p) as conn:
+            try:
+                for un, vf, al, lt in conn.execute(
+                        "SELECT username, verify_flag, alias, local_type FROM contact"):
+                    un = (un or "").strip()
+                    if un:
+                        out[un] = (int(vf or 0), (al or "").strip(), lt, False)
+            except sqlite3.Error as e:
+                log.detailed("stats", f"local_type 读取失败（分类降级）"
+                                      f"db={p.name}: {e}")
+                try:
+                    for un, vf, al in conn.execute(
+                            "SELECT username, verify_flag, alias FROM contact"):
+                        un = (un or "").strip()
+                        if un:
+                            out[un] = (int(vf or 0), (al or "").strip(), None, False)
+                except sqlite3.Error as e2:
+                    log.detailed("stats", f"verify_flag 读取失败（分类降级）"
+                                          f"db={p.name}: {e2}")
+            try:
+                for (un,) in conn.execute("SELECT username FROM biz_info"):
+                    un = (un or "").strip()
+                    if un:
+                        biz.add(un)
+            except sqlite3.Error as e:
+                log.detailed("stats", f"biz_info 读取失败（按无表降级）"
+                                      f"db={p.name}: {e}")
     except sqlite3.Error as e:
-        log.detailed("stats", f"contact.db 打不开（认证标记降级）db={p.name}: {e}")
+        log.detailed("stats", f"contact.db 打不开（分类降级）db={p.name}: {e}")
         return {}
-    try:
-        for un, vf, al in conn.execute(
-                "SELECT username, verify_flag, alias FROM contact"):
-            un = (un or "").strip()
-            if un:
-                out[un] = (int(vf or 0), (al or "").strip())
-    except sqlite3.Error as e:
-        # 老测试/旧库可能没有 verify_flag；没有认证信息时只靠 username 规则过滤。
-        log.detailed("stats", f"verify_flag 读取失败（公众号识别降级）"
-                              f"db={p.name}: {e}")
-    finally:
-        conn.close()
+    for un in biz:
+        prev = out.get(un)
+        if prev:
+            out[un] = (prev[0], prev[1], prev[2], True)
+        else:
+            out[un] = (0, "", None, True)
     with _CACHE_LOCK:
         _CONTACT_NAME_CACHE[key] = (sig, out)
     return out
@@ -543,24 +572,22 @@ def _contact_name_map(account: str) -> dict:
 
     names: dict = {}
     try:
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        with open_readonly_db(p) as conn:
+            try:
+                for un, remark, nick, alias in conn.execute(
+                        "SELECT username, remark, nick_name, alias FROM contact"):
+                    un = (un or "").strip()
+                    if un:
+                        names[un] = _best_contact_name(un, remark, nick, alias)
+            except sqlite3.Error as e:
+                # schema 不匹配时退化为无昵称，不影响统计主流程——排行里全是 wxid 的原因
+                log.detailed("stats", f"contact.db schema 不匹配（昵称降级为空）"
+                                      f"db={p.name}: {e}")
+                names = {}
     except sqlite3.Error as e:
         log.detailed("stats", f"contact.db 打不开（昵称表降级为空）"
                               f"db={p.name}: {e}")
         return names
-    try:
-        for un, remark, nick, alias in conn.execute(
-                "SELECT username, remark, nick_name, alias FROM contact"):
-            un = (un or "").strip()
-            if un:
-                names[un] = _best_contact_name(un, remark, nick, alias)
-    except sqlite3.Error as e:
-        # schema 不匹配时退化为无昵称，不影响统计主流程——排行里全是 wxid 的原因
-        log.detailed("stats", f"contact.db schema 不匹配（昵称降级为空）"
-                              f"db={p.name}: {e}")
-        names = {}
-    finally:
-        conn.close()
     with _CACHE_LOCK:
         _CONTACT_NAME_CACHE[key] = (sig, names)
     return names
@@ -626,17 +653,21 @@ def _load_disk_cache(account: str, sig):
     if not _sig_equal(data.get("sig"), sig):
         return None
     stats = data.get("stats")
-    return stats if isinstance(stats, dict) else None
+    if not isinstance(stats, dict) or stats.get("partial"):
+        return None
+    return stats
 
 
 def _save_disk_cache(account: str, sig, stats: dict) -> None:
-    if sig is None:
+    if sig is None or (isinstance(stats, dict) and stats.get("partial")):
+        # 不完整的统计不落盘（也不进 _MEM_CACHE）：否则在源文件变化前
+        # 部分失败结果会一直被当作缓存命中，直到重启或强制刷新。
         return
     p = _cache_file(account)
     try:
-        p.write_text(json.dumps({"version": _CACHE_VERSION, "sig": list(sig),
-                                 "stats": stats}, ensure_ascii=False),
-                     encoding="utf-8")
+        _paths.atomic_write_json(
+            p, {"version": _CACHE_VERSION, "sig": list(sig), "stats": stats},
+            ensure_ascii=False)
     except OSError as e:
         # 不影响进程内 _MEM_CACHE，但跨进程/重启后每次都要全量重扫（约 2.4s/8 万条）
         log.detailed("stats", f"统计缓存写入失败（重启后需全量重扫）"
@@ -680,7 +711,14 @@ def compute_stats(account: str, force: bool = False, log=None) -> dict:
 
     _l(f"[stats] {account}: 缓存未命中(miss)，开始全量扫描")
     stats = _scan(account, log=log)
-    if sig is not None:
+    if stats.get("partial"):
+        # 部分分片失败：不写 _MEM_CACHE / 磁盘缓存，下次请求重试自愈；
+        # 本次响应仍带 partial 标记，调用方可提示结果不完整。
+        # 注意：compute_stats 的形参 log 遮蔽了模块级 logger 别名 log
+        from siwx import logger as _stats_log
+        _stats_log.warn("stats",
+                        f"{account}: 统计扫描不完整（存在失败分片），本次结果不缓存")
+    elif sig is not None:
         _save_disk_cache(account, sig, stats)
         with _CACHE_LOCK:
             _MEM_CACHE[account] = (sig, stats)

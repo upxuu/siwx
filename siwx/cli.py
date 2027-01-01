@@ -358,13 +358,24 @@ def _register_plugin_commands(sub, common) -> None:
     可用的 type 关键字：str / int / float / flag（store_true）/ count。
     插件命令名与内置冲突时跳过并 warn（内置优先）。
     """
+    # 插件在 import 期可能往 stdout 打印日志/调试输出；--help 与 keys --json
+    # 的 stdout 必须保持干净（机器可解析），因此加载期把输出隔离到 stderr。
+    import contextlib
+    import io
+
+    from siwx import logger as _log
+    stderr_target = sys.stderr if sys.stderr is not None else io.StringIO()
+    prev_console = getattr(_log, "_CONSOLE", None)
     try:
-        from siwx.plugins import ensure_loaded, registry
-        ensure_loaded()
+        _log.set_console(stderr_target)
+        with contextlib.redirect_stdout(stderr_target):
+            from siwx.plugins import ensure_loaded, registry
+            ensure_loaded()
     except Exception as e:
-        from siwx import logger as _log
         _log.warn("plugin", f"插件 CLI 命令注册失败: {type(e).__name__}: {e}")
         return
+    finally:
+        _log.set_console(prev_console)
     if not registry.cli_commands:
         return
 

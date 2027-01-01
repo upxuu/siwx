@@ -13,16 +13,14 @@ import threading
 from pathlib import Path
 
 from siwx import logger as log
+from siwx import paths as _paths
 
 _LOCKS: dict = {}
 _LOCKS_GUARD = threading.Lock()
 
 
 def config_root() -> Path:
-    base = (os.environ.get("LOCALAPPDATA")
-            or os.environ.get("USERPROFILE")
-            or ".")
-    return Path(base) / "stories-in-wx" / "plugin_config"
+    return _paths.data_dir() / "plugin_config"
 
 
 def config_path(plugin: str) -> Path:
@@ -140,40 +138,49 @@ def load(plugin: str, schema: list = None) -> dict:
 def save(plugin: str, values: dict) -> None:
     """原子写入插件配置。"""
     p = config_path(plugin)
-    with _lock_for(plugin):
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(values, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        os.replace(tmp, p)
+    _paths.atomic_write_json(p, values,
+                             lock=_lock_for(_safe_plugin_name(plugin)),
+                             indent=1)
 
 
 def apply_update(plugin: str, schema: list, incoming: dict) -> dict:
     """按 schema 校验并合并一份更新（只接受 schema 里声明过的键）。
 
     返回写入后的完整配置值；非法字段回退默认并记录 warn。
+    整个 读→合并→原子写 在同一把每插件锁内完成，避免并发 POST 互相覆盖
+    （旧实现读取在锁外，两个并发更新各写各的会丢字段）。
     """
     from siwx import logger as log
 
-    current = build_values(schema, load_raw(plugin), plugin=plugin)
-    unknown = [k for k in (incoming or {}) if k not in current]
-    if unknown:
-        log.warn("plugin", f"{plugin} 设置忽略未声明字段: {', '.join(unknown[:5])}")
+    if not isinstance(incoming, dict):
+        log.warn("plugin", f"{plugin} 设置更新体不是 dict"
+                           f"（{type(incoming).__name__}），视为空更新")
+        incoming = {}
 
-    by_key = {item.get("key"): item for item in (schema or []) if item.get("key")}
-    changed = False
-    for key, value in (incoming or {}).items():
-        spec = by_key.get(key)
-        if spec is None:
-            continue
-        coerced = _coerce(spec, value)
-        if coerced is None:
-            log.warn("plugin", f"{plugin}.{key} 取值非法，回退默认")
-            coerced = spec.get("default")
-        if current.get(key) != coerced:
-            current[key] = coerced
-            changed = True
+    lock = _lock_for(_safe_plugin_name(plugin))
+    with lock:
+        current = build_values(schema, load_raw(plugin), plugin=plugin)
+        unknown = [k for k in incoming if k not in current]
+        if unknown:
+            log.warn("plugin", f"{plugin} 设置忽略未声明字段: "
+                               f"{', '.join(unknown[:5])}")
 
-    if changed:
-        save(plugin, current)
-    return current
+        by_key = {item.get("key"): item for item in (schema or [])
+                  if item.get("key")}
+        changed = False
+        for key, value in incoming.items():
+            spec = by_key.get(key)
+            if spec is None:
+                continue
+            coerced = _coerce(spec, value)
+            if coerced is None:
+                log.warn("plugin", f"{plugin}.{key} 取值非法，回退默认")
+                coerced = spec.get("default")
+            if current.get(key) != coerced:
+                current[key] = coerced
+                changed = True
+
+        if changed:
+            # 已在锁内：直接原子写（不再经 save() 二次取同一把非重入锁）
+            _paths.atomic_write_json(config_path(plugin), current, indent=1)
+        return current

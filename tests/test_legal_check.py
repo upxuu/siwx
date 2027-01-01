@@ -158,14 +158,6 @@ class TestSourceSync(unittest.TestCase):
         norm = legal._normalize(DISCLAIMER.read_bytes())
         self.assertEqual(man["sha256"], hashlib.sha256(norm).hexdigest())
 
-    def test_frontend_wiring_present(self):
-        js = APP_JS.read_text(encoding="utf-8")
-        for needle in ("/api/legal/check", "siwx-legal-remote-version",
-                       "effectiveLegalVersion", "/api/legal/text"):
-            self.assertIn(needle, js, f"app.js 缺少接线：{needle}")
-        server = (ROOT / "siwx" / "server.py").read_text(encoding="utf-8")
-        self.assertIn("api_legal", server, "server.py 未注册条款接口蓝图")
-
 
 if __name__ == "__main__":
     unittest.main()

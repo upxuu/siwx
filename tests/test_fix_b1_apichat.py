@@ -19,7 +19,7 @@ from urllib.parse import quote as urlquote
 
 from tests._base import IsolatedRootCase
 
-from siwx import api_chat
+from siwx import chat_parse, chat_store
 
 ACCOUNT = "wxid_test"
 CHAT = "wxid_friend"
@@ -145,7 +145,7 @@ class TestComposite49Labels(IsolatedRootCase):
 
     def test_build_messages_keeps_composite_label(self):
         # MCP / 导出共用入口：必须与聊天页同标签
-        self._assert_labels(api_chat.build_messages(
+        self._assert_labels(chat_parse.build_messages(
             self.acc, self.chat, account=self.account))
 
 
@@ -170,13 +170,13 @@ class TestFailedShardNotCached(IsolatedRootCase):
             return real_connect(path, *args, **kwargs)
 
         with mock.patch.object(sqlite3, "connect", flaky), \
-                mock.patch.object(api_chat._logger, "warn") as warn:
-            first = api_chat.shard_index(msg_dir)
+                mock.patch.object(chat_store._logger, "warn") as warn:
+            first = chat_store.shard_index(msg_dir)
 
         self.assertIn(_msg_table(good_chat), first)
         self.assertNotIn(_msg_table(bad_chat), first)
         self.assertNotIn(bad_db, [p for dbs in first.values() for p in dbs])
-        self.assertNotIn(str(msg_dir), api_chat._SHARD_INDEX,
+        self.assertNotIn(str(msg_dir), chat_store._SHARD_INDEX,
                          "存在失败分片时不得写进程内缓存")
         logged = " ".join(str(a) for call in warn.call_args_list
                           for a in call.args)
@@ -184,10 +184,10 @@ class TestFailedShardNotCached(IsolatedRootCase):
         self.assertIn("OperationalError", logged, "日志必须带异常类型")
 
         # 下一次请求（瞬时故障已消失）应重建完整索引并缓存
-        second = api_chat.shard_index(msg_dir)
+        second = chat_store.shard_index(msg_dir)
         self.assertIn(_msg_table(bad_chat), second)
-        self.assertEqual(api_chat.shards_for(acc, bad_chat), [bad_db])
-        self.assertIs(api_chat.shard_index(msg_dir), second,
+        self.assertEqual(chat_store.shards_for(acc, bad_chat), [bad_db])
+        self.assertIs(chat_store.shard_index(msg_dir), second,
                       "全部分片成功后应命中缓存（同一对象）")
 
 

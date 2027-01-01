@@ -1,26 +1,27 @@
 /* 聊天查看 —— 微信风布局 + 全局设计 token。
    交互态一律用 token（accent-soft / card-alt），不再出现黑白反色；
    本人气泡的微信绿收进局部 token --bubble-me（降饱和，深色主题单独声明）。 */
-@import url('./shared.css');
 .chat-wrap {
-  /* 本人气泡：微信绿降一档饱和，与新主色 #07c160 衔接 */
-  --bubble-me: #a9e284;
-  --bubble-me-line: #96d872;
-  --bubble-me-fg: #1a2b18;
-  display: grid; grid-template-columns: 300px minmax(0, 1fr);
+  /* 本人气泡：柔和鼠尾草绿，耐看低刺激，与主色体系衔接 */
+  --bubble-me: #e3f3ea;
+  --bubble-me-line: #cce6d7;
+  --bubble-me-fg: #1b2820;
+  display: grid; grid-template-columns: 292px minmax(0, 1fr);
   background: var(--card);
-  border: 1px solid var(--line); border-radius: var(--radius-lg);
-  overflow: hidden; height: calc(100vh - 56px); min-height: 520px;
-  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--border-base); border-radius: var(--radius-lg);
+  overflow: hidden; height: calc(100vh - 48px); min-height: 520px;
+  box-shadow: var(--elevation-xs);
 }
 [data-theme="dark"] .chat-wrap {
-  --bubble-me: #2f9e57;
-  --bubble-me-line: #37b063;
-  --bubble-me-fg: #ffffff;
+  --bubble-me: #1d3a2c;
+  --bubble-me-line: #28513d;
+  --bubble-me-fg: #e7f3ec;
 }
+/* 首屏未打开会话时隐藏侧边悬浮时间胶囊，避免空态出现孤立控件 */
+.chat-wrap:not(.open) .c-timeline { display: none; }
 .c-list {
   border-right: 1px solid var(--line);
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
   background: var(--card);
 }
 .c-top {
@@ -28,19 +29,19 @@
   border-bottom: 1px solid var(--line);
   background: var(--card);
 }
-.c-toolbar { display: flex; gap: 8px; }
+.c-toolbar { display: flex; gap: 8px; min-width: 0; }
 #c-search { flex: 1; min-width: 0; }
 #c-refresh {
-  width: 40px; min-height: 38px; flex: none;
-  border: 1px solid var(--line); background: var(--card);
-  border-radius: var(--radius-sm); cursor: pointer;
+  width: 34px; min-height: 34px; flex: none;
+  border: 1px solid var(--border-base); background: var(--card);
+  border-radius: var(--radius-md); cursor: pointer;
   color: var(--muted);
   display: inline-flex; align-items: center; justify-content: center;
-  transition: background .12s ease, color .12s ease, border-color .12s ease;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
-#c-refresh svg { width: 16px; height: 16px; }
-#c-refresh:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-fg); border-color: var(--accent-line); }
-#c-refresh:disabled { opacity: .45; cursor: not-allowed; border-style: dashed; }
+#c-refresh svg { width: 15px; height: 15px; }
+#c-refresh:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
+#c-refresh:disabled { opacity: .45; cursor: not-allowed; }
 #c-sessions { flex: 1; overflow-y: auto; }
 .sess {
   position: relative;
@@ -50,6 +51,8 @@
   border-bottom: 1px solid var(--line-soft);
   background: var(--card);
   transition: background .12s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 67px;
 }
 /* 头像框本体的尺寸/配色与导出页 .e-sess .ava 同收在 shared.css，这里只留锚定坐标 */
 .sess .ava { position: absolute; left: 12px; top: 13px; }
@@ -57,10 +60,10 @@
    86/58 两个数与 .tm/.tag 的字号联动，改其一必须同步 */
 .sess .name {
   display: block;
-  font-size: 13px; font-weight: 700; color: var(--text);
+  font-size: 13px; font-weight: 500; color: var(--text);
   line-height: 18px; min-height: 18px;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  margin: 0 0 4px 0; padding: 0 86px 0 0;
+  margin: 0 0 3px 0; padding: 0 86px 0 0;
 }
 .sess .prev {
   display: block;
@@ -77,8 +80,8 @@
 }
 .sess-group .name::after { content: "  +"; font-weight: 700; }
 .sess-group.open .name::after { content: "  −"; }
-.sess-official { padding-left: 78px; }
-.sess-official .ava { left: 28px; width: 30px; height: 30px; line-height: 28px; top: 16px; font-size: 11px; }
+.sess-folded, .sess-official { padding-left: 78px; }
+.sess-folded .ava, .sess-official .ava { left: 28px; width: 30px; height: 30px; line-height: 28px; top: 16px; font-size: 11px; }
 /* 空态/加载提示的公共底座在 shared.css（padding/字号/颜色），本页只留行高差异 */
 .c-empty, .c-loading { line-height: 1.7; }
 .c-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--card); }
@@ -88,28 +91,30 @@
   display: flex; align-items: center; gap: 10px;
   background: var(--card);
 }
-.c-titlebox { min-width: 0; }
-#c-title { font-size: 16px; font-weight: 700; color: var(--text); display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 38vw; }
-#c-sub { font-size: 12px; color: var(--muted); }
+.c-titlebox { flex: 1 1 auto; min-width: 0; }
+#c-title { font-size: 15px; font-weight: 600; color: var(--text); display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; }
+#c-sub { font-size: 12px; color: var(--faint); display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #c-back {
-  display: none;
-  border: 1px solid var(--line); background: var(--card);
-  border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; padding: 5px 10px;
+  display: none; flex: none;
+  border: 1px solid var(--border-base); background: var(--card);
+  border-radius: var(--radius-md); cursor: pointer; font-size: 13px; padding: 4px 10px;
   color: var(--muted);
 }
-#c-back:hover { background: var(--card-alt); color: var(--text); border-color: var(--line-strong); }
-.c-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+#c-back:hover { background: var(--card-alt); color: var(--text); border-color: var(--border-strong); }
+.c-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex: none; justify-content: flex-end; }
 .c-action, .c-icon-btn {
-  border: 1px solid var(--line); background: var(--card);
-  border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; padding: 7px 12px;
-  color: var(--text);
-  transition: background .12s ease, border-color .12s ease, color .12s ease;
+  border: 1px solid var(--border-base); background: var(--card);
+  border-radius: var(--radius-md); cursor: pointer; font-size: 12.5px; font-weight: 500; padding: 5px 11px;
+  min-height: 30px; color: var(--text); white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-.c-action:hover:not(:disabled), .c-icon-btn:hover { background: var(--card-alt); border-color: var(--line-strong); }
+.c-action:hover:not(:disabled), .c-icon-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.c-action.is-on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-fg); }
 .c-action:disabled { opacity: .45; cursor: not-allowed; }
-.c-action-primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-.c-action-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--on-accent); }
-.c-action.copied, .m-copy.copied { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.c-action-primary { border-color: var(--accent-solid); background: var(--accent-solid); color: var(--on-accent); }
+.c-action-primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); color: var(--on-accent); }
+.c-action-primary:active:not(:disabled) { background: var(--accent-solid-active); border-color: var(--accent-solid-active); }
+.c-action.copied, .m-copy.copied { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
 .c-body { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 #c-msgs {
   height: 100%; overflow-y: auto; padding: 22px 58px 22px 24px;
@@ -129,33 +134,38 @@
   display: inline-block; background: var(--chip-bg); color: var(--muted);
   font-size: 12px; border-radius: 999px; padding: 4px 12px; border: 0;
 }
-.m-row { display: table; width: 100%; margin: 4px 0; border-collapse: separate; border-spacing: 0; position: relative; }
-.m-row .cell-ava { display: table-cell; width: 42px; vertical-align: top; }
-.m-row .cell-body { display: table-cell; vertical-align: top; max-width: min(540px, 75vw); }
-.m-row.me .cell-ava { text-align: right; }
-.m-row.me { direction: rtl; }
-.m-row.me .cell-body { direction: ltr; text-align: right; }
+/* .m-row 不做 content-visibility:auto：含图/视频并懒加载的行高度会跳变，
+   滚动定位（时间轴跳转 / 锚点恢复）易漂移；.sess 列表行固定高度仍保留优化 */
+.m-row {
+  display: flex; align-items: flex-start; gap: 10px; width: 100%; margin: 4px 0; position: relative;
+}
+.m-row.sys { justify-content: center; text-align: center; }
+.m-row .cell-ava { flex: none; width: 34px; }
+.m-row .cell-body { min-width: 0; max-width: min(560px, 75%); display: flex; flex-direction: column; align-items: flex-start; }
+.m-row.me { flex-direction: row-reverse; }
+.m-row.me .cell-body { align-items: flex-end; text-align: right; }
 .m-ava {
-  width: 34px; height: 34px; border-radius: var(--radius-sm);
-  background: var(--card); color: var(--text); border: 1px solid var(--line);
-  font-size: 12px; font-weight: 700;
+  width: 34px; height: 34px; border-radius: var(--radius-md);
+  background: var(--card); color: var(--text); border: 1px solid var(--border-base);
+  font-size: 12px; font-weight: 600;
   text-align: center; line-height: 32px;
   overflow: hidden; position: relative; display: inline-block;
 }
 /* .m-ava img 的铺满规则与头像框共用，见 shared.css */
-.m-row.me .m-ava { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.m-name { font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
+.m-row.me .m-ava { background: var(--accent-solid); color: var(--on-accent); border-color: var(--accent-solid); }
+.m-name { font-size: 11.5px; color: var(--faint); margin-bottom: 3px; }
 .m-bubble {
   display: inline-block;
-  padding: 9px 12px; border-radius: var(--radius);
+  padding: 9px 13px; border-radius: 12px 12px 12px 4px;
   font-size: 13.5px; color: var(--text);
-  background: var(--card); border: 1px solid var(--line);
-  word-break: break-word; white-space: pre-wrap; line-height: 1.55;
+  background: var(--card); border: 1px solid var(--border-base);
+  word-break: break-word; white-space: pre-wrap; line-height: 1.56;
   text-align: left; max-width: 100%;
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--elevation-xs);
 }
 .m-row.me .m-bubble {
   background: var(--bubble-me); border-color: var(--bubble-me-line); color: var(--bubble-me-fg);
+  border-radius: 12px 12px 4px 12px;
   box-shadow: none;
 }
 .m-time { font-size: 10.5px; color: var(--muted); margin-top: 3px; }
@@ -198,7 +208,7 @@
   color: #fff; display: flex; align-items: center; justify-content: center;
   pointer-events: none; }
 .m-video-dur { position: absolute; right: 6px; bottom: 6px; font-size: 11px;
-  color: #fff; background: rgba(0, 0, 0, .55); border-radius: 4px;
+  color: var(--on-media); background: rgba(0, 0, 0, .55); border-radius: 4px;
   padding: 1px 6px; pointer-events: none; font-variant-numeric: tabular-nums; }
 .m-video-el { display: block; width: min(240px, 62vw); max-height: 320px;
   border-radius: var(--radius-sm); background: #000; }
@@ -207,7 +217,7 @@
 .m-finder-cover { position: relative; display: block; background: #000; min-height: 60px; }
 .m-finder-cover img { display: block; max-width: 100%; max-height: 300px; margin: 0 auto; cursor: zoom-in; }
 .m-finder-play { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; color: rgba(255,255,255,.88); text-shadow: 0 1px 6px rgba(0,0,0,.55); pointer-events: none; }
-.m-finder-dur { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,.55); color: var(--on-accent); font-size: 11px; padding: 1px 6px; border-radius: 4px; }
+.m-finder-dur { position: absolute; right: 6px; bottom: 6px; background: rgba(0,0,0,.55); color: var(--on-media); font-size: 11px; padding: 1px 6px; border-radius: 4px; }
 .m-finder-body { padding: 8px 10px; }
 .m-finder-desc { font-size: 13px; white-space: pre-line; word-break: break-word; }
 .m-finder-author { font-size: 11px; color: var(--muted); margin-top: 4px; }
@@ -233,18 +243,18 @@
 .m-row:not(.me) .m-copy { left: 84px; }
 .m-row.me .m-copy { right: 84px; }
 .m-row.sys .m-copy { left: 50%; transform: translateX(80px); }
-.m-row:hover .m-copy { opacity: 1; pointer-events: auto; }
+.m-row:hover .m-copy, .m-row:focus-within .m-copy { opacity: 1; pointer-events: auto; }
 .m-check {
   display: none; position: absolute; top: 9px; width: 20px; height: 20px; border-radius: 50%;
   border: 1px solid var(--line-strong); background: var(--card); color: transparent; text-align: center; line-height: 19px;
   font-size: 12px; font-weight: 800; z-index: 1;
 }
-.m-row:not(.me) .m-check { left: -4px; }
-.m-row.me .m-check { right: -4px; }
+.m-row:not(.me) .m-check { left: 2px; }
+.m-row.me .m-check { right: 2px; }
 .chat-wrap.selecting .m-row[data-key] { cursor: pointer; }
 .chat-wrap.selecting .m-check { display: block; }
-.m-row.selected { outline: 2px solid var(--accent-line); outline-offset: 3px; border-radius: var(--radius-sm); background: var(--accent-soft); }
-.m-row.selected .m-check { display: block; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.m-row.selected { outline: 2px solid var(--accent-line); outline-offset: 0; border-radius: var(--radius-sm); background: var(--accent-soft); }
+.m-row.selected .m-check { display: block; background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
 /* 多选「选择到这里」：消息之间的一条可点击横线（微信式范围连选）。
    只在「多选中且已有锚点」时显示——没有起点，连选没有意义。
    横线本身留 16px 命中区，平时是很淡的虚线，悬停变实线并浮出文字。 */
@@ -330,6 +340,11 @@
 .stat-title { font-weight: 700; color: var(--text); margin-bottom: 8px; }
 .stat-line { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line-soft); }
 .stat-line b { color: var(--accent-fg); }
+@media (max-width: 1180px) {
+  .c-head { padding: 10px 12px; gap: 8px; }
+  .c-actions { gap: 4px; }
+  .c-action { padding: 4px 8px; font-size: 12px; min-height: 28px; }
+}
 @media (max-width: 980px) {
   /* 窄屏此前把整条 .c-timeline display:none —— 而 jumpToTime() 只有这一条轨道
      能触发，「按时间跳转」在窄屏等于彻底消失。改为保留触发器（点击切 .pinned
@@ -339,11 +354,14 @@
   #c-msgs { padding-right: 30px; }
 }
 @media (max-width: 760px) {
-  .chat-wrap { grid-template-columns: 1fr; height: calc(100vh - 92px); min-height: 460px; border-radius: var(--radius); }
+  .chat-wrap { grid-template-columns: minmax(0, 1fr); height: calc(100vh - 92px); min-height: 460px; border-radius: var(--radius); }
+  .c-list { width: 100%; min-width: 0; overflow: hidden; border-right: 0; }
   .c-main { display: none; }
   .chat-wrap.open .c-main { display: flex; }
   .chat-wrap.open .c-list { display: none; }
-  #c-back { display: block; }
+  #c-back { display: block; padding: 4px 8px; }
+  .c-head { padding: 9px 10px; gap: 6px; }
+  .c-action { padding: 4px 7px; font-size: 11.5px; }
   #c-msgs { padding: 16px 12px; }
   .m-row .cell-body { max-width: calc(100vw - 88px); }
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -362,10 +380,14 @@
   padding: 7px 10px;
   border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--card-alt); color: var(--text, inherit);
-  font-size: 13px; outline: none;
+  font-size: 13px;
   transition: border-color .15s;
 }
-.c-filter-row input:focus { border-color: var(--accent); }
+.c-filter-row input:focus { border-color: var(--focus-ring); }
+.c-filter-row input:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
 .c-filter-row .c-action { flex: none; }
 .c-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 /* .chip 的字号/配色/形状底座在 shared.css；本页只留自己的留白、底色与过渡 */
@@ -384,10 +406,9 @@
 .c-filter-info { font-size: 12px; color: var(--muted); }
 .c-filter-info b { color: var(--accent-fg); }
 mark.m-hit {
-  background: #ffe58f; color: inherit;
+  background: var(--hit-bg); color: inherit;
   border-radius: 2px; padding: 0 1px;
 }
-[data-theme="dark"] mark.m-hit { background: #6e5b1a; }
 /* 从筛选结果跳回上下文：目标消息高亮闪烁，1.8s 后由 JS 移除 */
 .m-flash { animation: m-flash 1.7s ease-out 1; border-radius: var(--radius); }
 @keyframes m-flash {
@@ -395,3 +416,68 @@ mark.m-hit {
   100% { background: transparent; }
 }
 .c-empty-sub { font-size: 12px; opacity: .65; }
+
+/* ── 数字/时间统一等宽数字 ── */
+.m-time, .m-time-chip, .m-video-dur, .m-finder-dur, .sess .tm,
+.tl-count, .stat-card b, .stat-line b, .c-find-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 页内查找条（Ctrl/Cmd+F）────────────────────────────── */
+.c-find-bar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 7px 14px; border-bottom: 1px solid var(--line);
+  background: var(--card-alt);
+}
+.c-find-bar.hidden { display: none; }
+.c-find-bar input {
+  flex: 1; min-width: 0; padding: 5px 10px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--card); color: var(--text); font-size: 13px;
+}
+.c-find-bar input:focus { border-color: var(--focus-ring); outline: none; box-shadow: 0 0 0 3px var(--focus-halo); }
+.c-find-count { flex: none; min-width: 44px; text-align: center; font-size: 12px; color: var(--muted); }
+.c-find-btn {
+  flex: none; width: 28px; height: 28px; padding: 0;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--card); color: var(--text); cursor: pointer; font-size: 14px; line-height: 1;
+}
+.c-find-btn:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-fg); }
+/* CSS Custom Highlight API：仅支持 color/background-color 等少量属性 */
+::highlight(c-find) { background-color: var(--hit-bg); color: inherit; }
+::highlight(c-find-current) { background-color: var(--accent-solid); color: var(--on-accent); }
+/* 不支持 Highlight API 时的降级 mark */
+mark.c-find-hit { background: var(--hit-bg); color: inherit; border-radius: 2px; padding: 0 1px; }
+mark.c-find-hit.cur { background: var(--accent-solid); color: var(--on-accent); }
+
+/* ── 「回到最新」悬浮 pill ──────────────────────────────── */
+.c-jump-bottom {
+  position: absolute; left: 50%; bottom: 18px; z-index: 8;
+  transform: translateX(-50%);
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--card); color: var(--text);
+  box-shadow: var(--shadow-md); padding: 7px 14px;
+  font-size: 12px; font-weight: 600; cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.c-jump-bottom:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-fg); }
+.c-jump-bottom.has-new { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
+.c-jump-bottom.has-new:hover { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); color: var(--on-accent); }
+
+/* ── 会话列表骨架屏布局（动画本体统一复用 app.css 的纯平呼吸 .sk）── */
+.sess-skel {
+  position: relative; display: flex; flex-direction: column; gap: 8px;
+  padding: 14px 12px 14px 62px; min-height: 66px;
+  border-bottom: 1px solid var(--line-soft);
+  content-visibility: auto; contain-intrinsic-size: auto none auto 67px;
+}
+.sess-skel .sk-ava { position: absolute; left: 12px; top: 13px; width: 38px; height: 38px; border-radius: var(--radius-sm); }
+.sess-skel .sk-line { height: 10px; }
+.sess-skel .sk-w60 { width: 60%; }
+.sess-skel .sk-w35 { width: 35%; height: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  .sk { animation: none; }
+}
+@media (max-width: 760px) {
+  .c-jump-bottom { bottom: 12px; }
+}

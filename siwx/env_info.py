@@ -16,16 +16,76 @@ import io
 import platform
 import re
 import sys
+import threading
 
 from siwx import __version__
 from siwx import logger as _slog
 
-# 打码用户名：C:\Users\xxx / /Users/xxx / /home/xxx → <user>
+# 打码用户名：C:\Users\xxx / C:/Users/xxx / /Users/xxx / /home/xxx → <user>
+# 同时兼容正斜杠与反斜杠（Windows 路径在 JSON/日志里常以 / 形式出现）。
 _HOME_PATTERNS = (
-    re.compile(r"(?i)([a-z]:\\users\\)[^\\/]+"),
-    re.compile(r"(/users/)[^/]+", re.I),
-    re.compile(r"(/home/)[^/]+", re.I),
+    re.compile(r"(?i)([a-z]:[\\/]users[\\/])[^\\/]+"),
+    re.compile(r"(?i)([\\/](?:users|home)[\\/])[^\\/]+"),
 )
+
+# quiet=True 的线程局部输出捕获：不替换全局 sys.stdout 给别的线程写入制造
+# 竞争（contextlib.redirect_stdout 是进程全局的，多线程请求同时调用
+# env_info.collect(quiet=True) 会互相抢 sys.stdout，甚至吞掉其它线程日志）。
+_QUIET_TLS = threading.local()
+_QUIET_LOCK = threading.Lock()
+_QUIET_ACTIVE = 0
+_QUIET_PROXY = None
+
+
+class _ThreadLocalStdout:
+    """按线程路由写入的 stdout 代理：quiet 线程写入本地缓冲，其余线程直通。"""
+
+    def __init__(self, base):
+        self._base = base
+
+    def write(self, s):
+        buf = getattr(_QUIET_TLS, "buf", None)
+        if buf is not None:
+            return buf.write(s)
+        if self._base is None:
+            return len(s)
+        return self._base.write(s)
+
+    def flush(self):
+        buf = getattr(_QUIET_TLS, "buf", None)
+        if buf is not None:
+            return buf.flush()
+        if self._base is None:
+            return None
+        return self._base.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+@contextlib.contextmanager
+def _thread_quiet_stdout():
+    global _QUIET_ACTIVE, _QUIET_PROXY
+    buf = io.StringIO()
+    prev = getattr(_QUIET_TLS, "buf", None)
+    with _QUIET_LOCK:
+        if _QUIET_PROXY is None or sys.stdout is not _QUIET_PROXY:
+            _QUIET_PROXY = _ThreadLocalStdout(sys.stdout)
+            sys.stdout = _QUIET_PROXY
+        _QUIET_ACTIVE += 1
+        proxy = _QUIET_PROXY
+    _QUIET_TLS.buf = buf
+    try:
+        yield buf
+    finally:
+        _QUIET_TLS.buf = prev
+        with _QUIET_LOCK:
+            _QUIET_ACTIVE = max(0, _QUIET_ACTIVE - 1)
+            if _QUIET_ACTIVE == 0:
+                if sys.stdout is proxy:
+                    sys.stdout = proxy._base
+                if _QUIET_PROXY is proxy:
+                    _QUIET_PROXY = None
 
 
 def mask_path(value) -> str:
@@ -34,6 +94,16 @@ def mask_path(value) -> str:
     for pat in _HOME_PATTERNS:
         text = pat.sub(r"\1<user>", text)
     return text
+
+
+def _system_key() -> str:
+    """机器可读系统标识（审计 E2）：windows / darwin / linux。
+
+    前端平台提示（onboarding 向导 / 设置页）按 /api/settings/env 的
+    info.system 分支，浏览器 UA 只做端点失败时的兜底。取值域封闭，
+    未知平台给 unknown，前端按「非本平台」处理。"""
+    return {"win32": "windows", "darwin": "darwin", "linux": "linux"}.get(
+        sys.platform, "unknown")
 
 
 def _os_display() -> tuple[str, str]:
@@ -73,14 +143,12 @@ def collect(mask_user: bool = True, quiet: bool = False) -> dict:
     键为中文标签，值均为字符串，便于直接粘贴到 issue。
 
     mask_user=True 时对路径中的用户名打码。
-    quiet=True 时吞掉采集过程中的控制台输出（插件加载会打印日志），
-    供 CLI / 需要干净 stdout 的场景使用。**不要**在多线程请求里开启，
-    否则可能误吞其它线程的日志。
+    quiet=True 时通过线程局部 stdout 代理吞掉当前线程采集过程中的控制台输出
+    （插件加载会打印日志），供 CLI / 需要干净 stdout 的场景使用；其它线程写入直通。
     """
     if not quiet:
         return _collect(mask_user)
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    with _thread_quiet_stdout():
         return _collect(mask_user)
 
 
@@ -102,6 +170,7 @@ def _collect(mask_user: bool) -> dict:
         _slog.detailed("env", f"运行模式探测失败: {type(e).__name__}: {e}")
 
     os_name, os_version = _os_display()
+    info["system"] = _system_key()          # 审计 E2：机器可读，给前端消费
     info["操作系统"] = os_name
     info["系统版本"] = os_version
     info["系统架构"] = platform.machine() or "unknown"
@@ -112,7 +181,7 @@ def _collect(mask_user: bool) -> dict:
         info["程序目录"] = show(paths.app_root())
         info["数据目录"] = show(paths.data_dir())
         info["输出目录"] = show(paths.out_root())
-        info["日志目录"] = show(paths.app_root() / "logs")
+        info["日志目录"] = show(paths.logs_dir())
     except Exception as e:
         # 审计 §3.6:104-111：目录四行整块消失（path 问题恰是最常见故障），
         # warn + "不可读"占位（对齐下方密钥库做法）
@@ -138,7 +207,10 @@ def format_text(info: dict | None = None, mask_user: bool = True,
     """渲染成可直接粘贴到 issue 的 Markdown 文本块。"""
     info = info if info is not None else collect(mask_user=mask_user, quiet=quiet)
     lines = ["### 环境信息", ""]
-    lines.extend(f"- {key}: {value}" for key, value in info.items())
+    # 审计 E2：system 是给前端消费的机器可读键，粘贴文本由「操作系统」行
+    # 承担展示职责，渲染时跳过避免 issue 文本出现冗余行
+    lines.extend(f"- {key}: {value}" for key, value in info.items()
+                 if key != "system")
     return "\n".join(lines)
 
 

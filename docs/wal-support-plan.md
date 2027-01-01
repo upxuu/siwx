@@ -81,7 +81,7 @@ SIWX 在收集数据库时**主动排除** `-wal` / `-shm`：
 
 - `siwx/sqlcipher.py:85-93` — `collect_db_files()` 的过滤条件
   `if not name.endswith(".db") or name.endswith("-wal") or name.endswith("-shm"): continue`
-- `docs/data-safety-audit-2026-09-19.md:279` 记录了理由：**避免读到未提交的中间态**
+- `docs/archive/data-safety-audit-2026-09-19.md:279` 记录了理由：**避免读到未提交的中间态**
 - `docs/module-sqlcipher.md:70` 同样记录「排除 -wal / -shm 文件」
 
 ### 1.2 由此产生的可见性延迟
@@ -541,7 +541,7 @@ hit = (m.get("size") == e.size
 | 文档 | 位置 | 改动 |
 |---|---|---|
 | `docs/module-sqlcipher.md` | 第 70 行「排除 -wal / -shm 文件」 | 改为「排除 -shm；-wal 作为附件参与合并」 |
-| `docs/data-safety-audit-2026-09-19.md` | 第 279 行 | 该条已不再是当前行为，需标注「已由 WAL 方案取代」并说明新的安全保证 |
+| `docs/archive/data-safety-audit-2026-09-19.md` | 第 279 行 | 该条已不再是当前行为，需标注「已由 WAL 方案取代」并说明新的安全保证 |
 | `docs/architecture.md` | 「阶段 3：数据库解密」 | 补充 WAL 合并步骤 |
 | `docs/module-wal.md` | 新建 | 格式事实 + 提交语义 |
 | `README.md` | 「性能表现」表 | 若解密速度有变化，更新实测值 |

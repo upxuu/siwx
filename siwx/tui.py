@@ -2,8 +2,8 @@
 
 扩展方式：
 - TAG_STYLES 注册表：日志前缀 [xxx] → 样式，加一行即可支持新策略的配色；
-- 需要新组件时在本模块加函数，cli.py 只消费这里的组件，不直接碰 rich：
-  输出走 `print_line`，表格边框走 `box_or_ascii`，单元格里的装饰字符走 `glyph`，
+- 需要新组件时在本模块加函数，输出统一走 `print_line`（`cli.py` 建表时也通过
+  它输出），表格边框走 `box_or_ascii`，单元格里的装饰字符走 `glyph`，
   这样控制台编码兜底（见 console_glyphs）不会在新增组件上失效。
 - 本模块内的新输出请一律用 `_print`，不要直接 `console.print`。
 """
@@ -18,7 +18,7 @@ from rich.text import Text
 from rich.theme import Theme
 from rich.columns import Columns
 
-from siwx import logger as log
+from siwx import logger as _log
 from siwx import console_glyphs
 
 # 不绑定 file：rich 默认延迟取 sys.stdout，这样打包成 --noconsole（stdout 为
@@ -39,6 +39,24 @@ THEME = Theme({
 })
 
 console = Console(theme=THEME)
+
+
+def _raise_broken_pipe(*_args, **_kwargs):
+    """替代 rich 默认 on_broken_pipe：默认实现会 dup2 devnull 到 stdout
+    并 SystemExit(1)，在 TUI 里会杀掉整个命令（还会破坏被重定向的 fd）。
+    这里只把 BrokenPipeError 抛回给 _print 的兜底分支跳过本行。"""
+    raise BrokenPipeError("output stream closed")
+
+
+def _install_safe_broken_pipe(cons) -> None:
+    """给 Console 实例装上不会杀进程的断管处理器（仅首次）。"""
+    if getattr(cons, "_siwx_bp_safe", False):
+        return
+    try:
+        cons.on_broken_pipe = _raise_broken_pipe
+        cons._siwx_bp_safe = True
+    except Exception:
+        pass  # 不可写属性的替身 Console：退回 _print 的异常兜底
 
 BANNER = """\
 [bold #2f6fdb]╭──────────────────────────────────────────╮
@@ -107,14 +125,19 @@ def _print(renderable) -> None:
             if console_glyphs.translate(plain, enc) != plain:
                 renderable = Text(console_glyphs.safe_text(plain, enc),
                                   style=renderable.style)
+    _install_safe_broken_pipe(console)
     try:
         console.print(renderable)
     except UnicodeEncodeError:
         try:
-            log.detailed("tui", "控制台无法编码部分字符，本行以纯文本降级输出")
+            _log.detailed("tui", "控制台无法编码部分字符，本行以纯文本降级输出")
             console.print(_flat_text(renderable, enc), plain=True, crop=False)
         except Exception:  # noqa: BLE001 — 输出路径不许把命令打崩
-            log.detailed("tui", "控制台无法渲染本行，已跳过")
+            _log.detailed("tui", "控制台无法渲染本行，已跳过")
+    except (BrokenPipeError, OSError, ValueError, AttributeError, SystemExit) as e:
+        # 管道下游关闭（如 `python run.py ... | head`）或 stdout 已关闭/为 None：
+        # 输出只是附加通道，绝不能把命令打崩。
+        _log.detailed("tui", f"输出流已断开或关闭（{type(e).__name__}），本行已跳过")
 
 
 def _flat_text(renderable, enc) -> str:
@@ -130,10 +153,7 @@ def _flat_text(renderable, enc) -> str:
 
 
 def print_line(renderable) -> None:
-    """对外输出口：cli.py 自建的表格也走这里，拿到同样的编码兜底。
-
-    模块注释说 cli.py 不直接碰 rich，这个口子就是给它留的唯一出口。
-    """
+    """对外输出口：cli.py 自建的表格也走这里，拿到同样的编码兜底。"""
     _print(renderable)
 
 
@@ -185,7 +205,7 @@ def account_table(dirs_with_counts):
 
 
 def step(title: str) -> None:
-    console.print()
+    _print("")
     _print(Panel(f"[bold]{glyph(title)}[/]", box=box_or_ascii(box.SQUARE),
                  border_style="#2f6fdb", padding=(0, 2)))
 
@@ -243,8 +263,12 @@ def make_status_bar(getter) -> Text:
     return t
 
 
-def run_live_status(getter, on_start):
-    """常驻状态栏：后台线程 + ANSI 转义码，Windows cmd 可靠。"""
+def run_live_status(getter, on_start, stop_event=None):
+    """常驻状态栏：后台线程 + ANSI 转义码，Windows cmd 可靠。
+
+    stop_event（threading.Event，可选）置位时优雅退出（供测试/程序化停止）；
+    输出流断开或关闭时自动停止刷新而不是抛异常。
+    """
     import os
     import sys
     import threading
@@ -256,9 +280,13 @@ def run_live_status(getter, on_start):
             kernel32 = ctypes.windll.kernel32
             kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
         except Exception:
-            pass
+            pass  # 非交互控制台/无句柄：启用 ANSI 失败不影响运行
 
-    on_start()
+    try:
+        on_start()
+    except (BrokenPipeError, OSError, ValueError, AttributeError) as e:
+        _log.detailed("tui", f"状态栏启动回调输出流不可用: {type(e).__name__}")
+        return
 
     status = ["初始化…"]
     running = True
@@ -266,6 +294,9 @@ def run_live_status(getter, on_start):
     # 每秒轮询一次，必须节流：连续失败 N 次才 warn（审计 §7.5 热路径纪律）。
     # 1（首次即报，"状态栏长期 …"的根因第一现场）+ 之后每 60 次（约 1 分钟）。
     bar_fail = {"n": 0}
+
+    def _stopped() -> bool:
+        return (not running) or (stop_event is not None and stop_event.is_set())
 
     def _bar():
         try:
@@ -275,27 +306,45 @@ def run_live_status(getter, on_start):
         except Exception as e:
             bar_fail["n"] += 1
             if bar_fail["n"] == 1 or bar_fail["n"] % 60 == 0:
-                log.warn("server", f"TUI 状态栏渲染连续失败 {bar_fail['n']} 次"
+                _log.warn("server", f"TUI 状态栏渲染连续失败 {bar_fail['n']} 次"
                                    f"（状态栏将显示默认值）: {type(e).__name__}: {e}")
             return make_status_bar({})
 
     def _loop():
-        while running:
+        while not _stopped():
             text = _bar()
             # 状态栏走裸 ANSI 输出（不经 _print），job 字段带 √/×（server.py），
             # 两者均在 GBK 码表里；这里的降级只兜降级表内的残留字符
-            line = console_glyphs.safe_text(str(text),
-                                            console_glyphs.target_encoding(sys.stdout))
-            sys.stdout.write(f"\0337\033[999;0H\033[2K{line}\0338")
-            sys.stdout.flush()
-            time.sleep(1)
+            try:
+                out = sys.stdout
+                if out is None:
+                    break
+                line = console_glyphs.safe_text(
+                    str(text), console_glyphs.target_encoding(out))
+                out.write(f"\0337\033[999;0H\033[2K{line}\0338")
+                out.flush()
+            except (BrokenPipeError, OSError, ValueError, AttributeError) as e:
+                _log.detailed("tui", f"状态栏输出流不可用（{type(e).__name__}），"
+                                    f"停止刷新")
+                break
+            if stop_event is not None:
+                if stop_event.wait(1):
+                    break
+            else:
+                time.sleep(1)
 
     t = threading.Thread(target=_loop, daemon=True)
     t.start()
 
     try:
-        while True:
-            time.sleep(0.5)
+        while not _stopped():
+            if stop_event is not None:
+                if stop_event.wait(0.5):
+                    break
+            else:
+                time.sleep(0.5)
     except KeyboardInterrupt:
         running = False
         raise
+    finally:
+        running = False

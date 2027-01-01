@@ -165,8 +165,15 @@ def _clean_stale_parts(dst: Path) -> None:
                        f"清理陈旧解密临时文件 {removed} 个（dst={dst.name}）")
 
 
-def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None) -> int:
+def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None,
+                     verify_pages: bool = True) -> int:
     """流式整库解密：页读 → AES-256-CBC → 明文 SQLite 写出。返回总页数。
+
+    verify_pages=True（默认）逐页校验 HMAC-SHA512（页号参与），任何一页
+    被篡改/损坏即拒绝，绝不产出看似成功的明文库；verify_pages=False 仅跳过
+    后续页 HMAC（page1 密钥验证仍保留）。
+    文件大小不是 PAGE_SZ 整数倍时一律拒绝（截断文件不再补零静默产出
+    “成功”库）。
 
     优化（v0.3.2）:
     - 内联 CBC XOR：消除函数调用开销（~9% 提升）
@@ -177,7 +184,7 @@ def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None) -> int
     - 由「大整数 ``from_bytes``/``to_bytes``」改为 pycryptodome 的 C 实现
       ``strxor.strxor``。原写法占单库解密耗时约 39%（``from_bytes`` 28%
       + ``to_bytes`` 11%），实测内核 164 → 419 MB/s、整账号端到端 1.39x，
-      输出**字节级等价**（见 ``tests/test_regressions.py::TestCryptoIntact``）。
+      输出**字节级等价**。
       ``strxor`` 属于既有的 pycryptodome 依赖，未引入任何新的外部依赖。
     """
     from Crypto.Cipher import AES
@@ -216,6 +223,10 @@ def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None) -> int
         size = os.fstat(fin.fileno()).st_size
         if size < PAGE_SZ:
             raise ValueError("文件不足一页")
+        if size % PAGE_SZ != 0:
+            raise ValueError(
+                f"加密库大小 {size} 不是页大小 {PAGE_SZ} 的整数倍"
+                f"（文件被截断或损坏） src={src.name}")
         page1 = fin.read(PAGE_SZ)
         if not verify_enc_key(enc_key, page1):
             # 上下文进异常消息（多账号场景定位是哪个库哪个密钥；严守脱敏口径）
@@ -225,7 +236,8 @@ def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None) -> int
             )
         dst = Path(dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        total_pages = (size + PAGE_SZ - 1) // PAGE_SZ
+        total_pages = size // PAGE_SZ
+        mac_key = _mac_key(enc_key, page1[:SALT_SZ]) if verify_pages else None
 
         # 先写同目录临时文件，整库成功后再原子替换。原实现直接写 dst，一旦解密
         # 中途异常（磁盘满、源库被截断），会把原本有效的明文库覆盖成截断文件，
@@ -261,8 +273,15 @@ def decrypt_database(src: Path, dst: Path, enc_key: bytes, progress=None) -> int
 
             # 后续页：内联循环（消除函数调用开销）
             for pgno, chunk in enumerate(iter(lambda: fin.read(PAGE_SZ), b""), start=2):
-                if len(chunk) < PAGE_SZ:
-                    chunk = chunk + b"\x00" * (PAGE_SZ - len(chunk))
+                if len(chunk) != PAGE_SZ:
+                    raise ValueError(
+                        f"page{pgno} 读取不完整（文件在解密期间被截断） src={src.name}")
+                if verify_pages:
+                    hm = hmac.new(mac_key, chunk[:PAGE_SZ - HMAC_SZ], hashlib.sha512)
+                    hm.update(struct.pack("<I", pgno))
+                    if not hmac.compare_digest(hm.digest(), chunk[PAGE_SZ - HMAC_SZ:]):
+                        raise ValueError(
+                            f"page{pgno} HMAC 验证失败（数据损坏或被篡改） src={src.name}")
                 iv = chunk[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + IV_SZ]
                 ct = chunk[:body_len]
                 pt = xor(iv + ct[:len(ct) - 16], aes_dec(ct))

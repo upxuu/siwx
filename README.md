@@ -436,6 +436,7 @@ git push origin v5.0.0
 | 贡献者                                             | 说明                        |
 | ----------------------------------------------- | ------------------------- |
 | [ImUpXuu](https://github.com/ImUpXuu)           | 项目作者，核心架构与 Windows 端      |
+| [Wong0728](https://github.com/Wong0728)         | 前端体验优化与已知问题修复 |
 | [lcrworld-jtl](https://github.com/lcrworld-jtl) | macOS 端密钥提取，LLDB + PBKDF2 |
 | [autoxxx](https://github.com/autoxxx)           | macOS 微信 4.2 登录页诱饵 KDF 定位与修复（多候选收集） |
 | [noobakong](https://github.com/noobakong)       | 聊天 zstd 解压并发崩溃修复（线程安全串行化） |

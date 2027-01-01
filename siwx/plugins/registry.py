@@ -1,10 +1,10 @@
-"""插件注册表 —— 单一中央 Registry + 17 个类型化 hook 命名空间。
+"""插件注册表 —— 单一中央 Registry + 18 个类型化 hook 命名空间。
 
 设计要点：
 
-1. **内置不动**：内置的 8 种导出格式、4 个密钥策略、6 个 MCP 工具、6 个 UI 页面
-   全部留在原处作为"默认层"。注册表**只装插件层**。消费方按「内置 → 插件」合并，
-   因此零插件时行为与不引入插件系统时逐字节一致。
+1. **内置不动**：内置的 8 种导出格式、4 个 Windows 密钥策略（macOS/Linux 3 个）、
+   11 个 MCP 工具、5 个 UI 页面全部留在原处作为"默认层"。注册表**只装插件层**。
+   消费方按「内置 → 插件」合并，因此零插件时行为与不引入插件系统时逐字节一致。
 
 2. **零插件零开销**：每个 hook 命名空间都提供 `has()` / `__bool__`，消费方写成
    `if not registry.pages: <原逻辑>` 即可短路，不产生额外分支成本。
@@ -240,7 +240,7 @@ class RendererNS(_Namespace):
                                  f"{old_name} 独占（priority 更高），"
                                  f"{new_name} 永不生效")
         except Exception:
-            pass
+            pass  # 渲染器重叠仅用于加载期诊断，埋点失败不影响注册
         super().add(item)
 
     def for_type(self, local_type) -> Optional[Renderer]:
@@ -261,6 +261,7 @@ class DecoratorNS(_Namespace):
         self._stuck: set = set()          # 已超时被放弃、仍在后台跑的线程池
         self._guard = threading.Lock()
         self._skip_log_ts: dict = {}      # plugin -> 上次"熔断跳过"detailed 的时间
+        self._stuck_log_ts: float = 0.0   # 上次"卡住线程过多"warn 的时间（节流用）
 
     def _tripped(self, plugin: str) -> bool:
         import time
@@ -318,16 +319,22 @@ class DecoratorNS(_Namespace):
                 continue
             with self._guard:
                 if len(self._stuck) >= self._MAX_STUCK:
-                    # 已有过多插件线程卡住：整体熔断，避免拖垮宿主
-                    log.warn("plugin",
-                             f"插件装饰器卡住线程过多（{len(self._stuck)}），"
-                             f"暂停调用")
+                    # 已有过多插件线程卡住：整体熔断，避免拖垮宿主。
+                    # 热路径会高频命中该分支——warn 每 60s 最多一条，防止刷屏。
+                    now = _time.time()
+                    if now - self._stuck_log_ts >= 60:
+                        self._stuck_log_ts = now
+                        log.warn("plugin",
+                                 f"插件装饰器卡住线程过多（{len(self._stuck)}），"
+                                 f"暂停调用")
                     return target
             budget = min(int(dec.timeout_ms or 50), max_ms) / 1000.0
             ex = _cf.ThreadPoolExecutor(max_workers=1)
             t0 = _time.perf_counter()
             try:
-                patch = ex.submit(dec.decorate, target, ctx).result(
+                # 传 target 的浅拷贝：超时后插件线程仍在后台运行，若把主线程
+                # 字典引用交给它，迟到线程会就地篡改已返回给调用方的数据。
+                patch = ex.submit(dec.decorate, dict(target), ctx).result(
                     timeout=budget)
                 ex.shutdown(wait=False)
                 if isinstance(patch, dict) and patch:
