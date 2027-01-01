@@ -208,7 +208,12 @@ class TestStatsCacheCorrectness(IsolatedRootCase):
 
         with mock.patch.object(stats._paths, "atomic_write_json", side_effect=spy):
             stats._save_disk_cache(self.account, sig, {"total": 3, "partial": False})
-        self.assertEqual(called, [self.acc / ".siwx_stats.json"])
+        # Windows CI 的临时目录可能同时出现 8.3 短路径与长路径两种写法，
+        # 断言路径时统一做 realpath + normcase，避免同一文件因表示形式不同失败。
+        self.assertEqual(
+            [os.path.normcase(os.path.realpath(str(p))) for p in called],
+            [os.path.normcase(os.path.realpath(str(self.acc / ".siwx_stats.json")))],
+        )
         data = json.loads((self.acc / ".siwx_stats.json").read_text(encoding="utf-8"))
         self.assertEqual(data["stats"]["total"], 3)
         self.assertEqual(data["sig"], [list(x) for x in sig])
