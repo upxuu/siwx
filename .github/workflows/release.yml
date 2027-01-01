@@ -104,6 +104,8 @@ jobs:
       # 类问题在这里提前暴露，且不引入 PyInstaller 依赖。
       - name: 轻量打包/资源导入校验
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
           from pathlib import Path
