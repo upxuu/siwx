@@ -46,7 +46,7 @@ def image_format(block16: bytes):
 
 
 def collect_ciphertexts(limit_recent=40):
-    """取最近 N 张 V2 图的 (路径, AES首块16B, XOR密钥字节?, xor段前16B)。"""
+    """取最近 N 张 V2 图的 (路径, AES首块16B)。"""
     files = sorted(SNS_IMG.rglob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
     out = []
     for f in files:

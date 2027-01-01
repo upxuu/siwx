@@ -2,10 +2,11 @@
 
 - Windows：DPAPI（CryptProtectData + 项目熵）；
 - macOS：Keychain 保管文件密钥 + AES-256-GCM（格式 `SIWXKEY2`，见
-  `siwx/keystore_macos.py`）；Keychain 不可用（锁定/无 GUI/自检失败）时
-  回退明文 JSON 并告警；
+  `siwx/keystore_macos.py`）；Keychain 不可用或加密失败时，若原文件已是
+  `SIWXKEY2` 密文则拒绝降级明文覆盖并抛 `OSError`，否则回退明文 JSON (0600)
+  并告警；
 - Linux：明文 JSON 兜底（0600）——见 MACOS_SUPPORT.md / THREAT_MODEL.md。
-接口一致：load / save / insert / unique_keys / store_path。
+接口一致：load / save / insert / unique_keys / store_path（新增 update）。
 """
 import ctypes
 import json
@@ -19,11 +20,35 @@ from pathlib import Path
 from siwx import logger as _slog
 
 _ENTROPY = b"stories-in-wx::keystore::v1"
+_KEYSTORE_MAGIC = b"SIWXKEY2"
 
 # 进程内写锁：Web API 是多线程，同一进程内两个写者同时 os.replace 同一目标
 # 在 Windows 上会撞 WinError 5（MOVEFILE_REPLACE_EXISTING 共享冲突）。唯一
 # 临时名只解决"临时文件互踩"，目标文件本身的替换仍需串行化。
-_SAVE_LOCK = threading.Lock()
+# 用 RLock：update() 持锁完成 load→mutate→save，内部 save() 可重入。
+_SAVE_LOCK = threading.RLock()
+
+
+class KeystoreReadError(OSError):
+    """密钥库文件存在但读取/解密/解析失败（区别于「文件不存在」）。"""
+
+
+class _FailedStore(dict):
+    """读取失败时的空库占位：== {} 兼容旧调用，但带 failed 标记。
+
+    调用方据此禁止「把空库 save() 回去」——否则一次临时读取失败就会
+    把磁盘上的历史密钥库覆盖清空。"""
+
+    failed = True
+
+    def __init__(self, reason: str = ""):
+        super().__init__()
+        self.reason = reason
+
+
+def load_failed(store) -> bool:
+    """store 是否来自读取失败（空值但不可当作「本来就是空库」覆盖写回）。"""
+    return isinstance(store, _FailedStore) or bool(getattr(store, "failed", False))
 
 _USE_DPAPI = sys.platform == "win32"
 _IS_MACOS = sys.platform == "darwin"
@@ -112,25 +137,56 @@ def _macos_reason() -> str:
         return "模块加载失败"
 
 
-def _protect(data: bytes) -> bytes:
+def _is_encrypted_file(p: Path) -> bool:
+    """目标文件当前是否已是 SIWXKEY2 密文（判断能否安全回退明文）。"""
+    try:
+        with open(p, "rb") as f:
+            return f.read(len(_KEYSTORE_MAGIC)) == _KEYSTORE_MAGIC
+    except OSError:
+        return False
+
+
+def _protect(data: bytes, target=None) -> bytes:
     """静止加密入口：Windows DPAPI / macOS Keychain+AES-GCM / 其余明文兜底。
 
     macOS 没有 DPAPI 等价物，旧实现是明文 JSON（0600）。Keychain 不可用
-    （钥匙串锁定 / 无 GUI 会话 / 自检失败）时回退明文并告警——宁可保持旧行为，
-    也不要把用户卡在「读不出密钥库」的状态。
+    （钥匙串锁定 / 无 GUI 会话 / 自检失败）时回退明文并告警——只在全新保存
+    或原文件本就是明文时允许；若目标文件已是 SIWXKEY2 密文，回退明文会
+    把已加密的密钥库永久降级，必须拒绝（抛 OSError，原密文保持不动）。
     """
     if _USE_DPAPI:
         return _dpapi_protect(data)
     if _IS_MACOS:
+        if target is None:
+            # 直调 _protect(data)（旧签名）时默认以密钥库落盘路径为目标
+            try:
+                target = store_path()
+            except Exception:
+                target = None
+        was_encrypted = bool(target is not None and _is_encrypted_file(Path(target)))
         if _macos_keychain_active():
             try:
                 from siwx import keystore_macos
                 return keystore_macos.encrypt(data)
             except Exception as e:
+                if was_encrypted:
+                    _slog.error(
+                        "keystore",
+                        f"macOS Keychain 加密失败，拒绝用明文覆盖已加密密钥库: "
+                        f"{type(e).__name__}: {e}")
+                    raise OSError(
+                        "macOS Keychain 加密失败，拒绝用明文覆盖已加密密钥库"
+                    ) from e
                 _slog.warn("keystore",
                            f"macOS Keychain 加密失败，回退明文 0600: "
                            f"{type(e).__name__}: {e}")
         else:
+            if was_encrypted:
+                _slog.error(
+                    "keystore",
+                    "macOS Keychain 不可用，拒绝用明文覆盖已加密密钥库"
+                    f"（{_macos_reason()}）")
+                raise OSError("macOS Keychain 不可用，拒绝用明文覆盖已加密密钥库")
             _slog.warn("keystore",
                        "macOS Keychain 不可用，密钥库暂以明文 0600 落盘"
                        f"（{_macos_reason()}）")
@@ -144,7 +200,7 @@ def _unprotect(data: bytes) -> bytes:
     if _IS_MACOS:
         from siwx import keystore_macos
         if keystore_macos.is_encrypted(data):
-            # 失败抛 OSError → load() 记 warn 并返回空库（与旧读取失败语义一致）
+            # 失败抛 OSError/ValueError → load() 记 warn 并返回失败占位库
             return keystore_macos.decrypt(data)
     return data
 
@@ -185,11 +241,42 @@ def _safe_root() -> Path:
         return Path(tempfile.gettempdir())
 
 
+def _validate_store(data) -> dict:
+    """schema 校验：顶层必须是 dict、条目必须是 dict、key 必须是 str。
+
+    坏记录跳过并告警（不泄露 key 内容），避免后续 unique_keys/解析在任意
+    位置抛 AttributeError/TypeError 打断整条解密链。顶层类型错误视为文件
+    损坏（抛 ValueError 交由 load 走失败语义）。"""
+    if not isinstance(data, dict):
+        raise ValueError(f"密钥库顶层不是 dict（{type(data).__name__}）")
+    out = {}
+    for salt, rec in data.items():
+        if not isinstance(rec, dict):
+            _slog.warn("keystore",
+                       f"密钥库跳过格式异常条目 salt={str(salt)[:16]}… "
+                       f"（条目类型 {type(rec).__name__}）")
+            continue
+        if not isinstance(rec.get("key"), str):
+            _slog.warn("keystore",
+                       f"密钥库跳过缺少有效 key 的条目 salt={str(salt)[:16]}…")
+            continue
+        out[salt] = rec
+    return out
+
+
+def _parse_store(raw: bytes) -> dict:
+    return _validate_store(json.loads(_unprotect(raw).decode("utf-8")))
+
+
 def load() -> dict:
     """读取密钥库 → {salt_hex: {"key": hex, "strategy": str, "updated": ts}}。
 
     向后兼容：若新位置没有密钥库而旧位置（安装目录/stories-in-wx）存在，
     读取旧数据并尽力迁移到新位置；迁移失败（如旧目录只读）不影响读取。
+
+    失败语义：文件不存在返回普通 {}；文件存在但读取/解密/解析失败返回
+    _FailedStore（== {} 但 load_failed() 为 True，update/save 调用方可据此
+    拒绝覆盖写回，避免把历史密钥清空）。需要异常语义时用 load_strict()。
     """
     p = store_path()
     legacy = _legacy_store_path()
@@ -197,10 +284,10 @@ def load() -> dict:
         if not legacy.is_file() or legacy == p:
             return {}
         try:
-            store = json.loads(_unprotect(legacy.read_bytes()).decode("utf-8"))
+            store = _parse_store(legacy.read_bytes())
         except (OSError, ValueError) as e:
             _slog.warn("keystore", f"旧位置密钥库读取失败 path={legacy} err={e}")
-            return {}
+            return _FailedStore(f"{type(e).__name__}: {e}")
         try:
             save(store)  # 尽力迁移到新位置，失败不阻塞
         except OSError as e:
@@ -208,12 +295,12 @@ def load() -> dict:
         return store
     try:
         raw = p.read_bytes()
-        store = json.loads(_unprotect(raw).decode("utf-8"))
+        store = _parse_store(raw)
     except (OSError, ValueError) as e:
         # 审计 §3.5:136-139（本链路最值得修的一处）：主路径读取失败 = 整个
         # 密钥库静默清零，下次必然全量重收割
         _slog.warn("keystore", f"密钥库读取失败 path={p} err={e}（可尝试备份该文件后重跑）")
-        return {}
+        return _FailedStore(f"{type(e).__name__}: {e}")
     # macOS 一次性迁移：旧版明文 → Keychain 密文（失败保持明文，不丢数据）
     if _IS_MACOS and store:
         try:
@@ -225,6 +312,29 @@ def load() -> dict:
             _slog.detailed("keystore", f"密钥库加密迁移失败（保持明文）: "
                                       f"{type(e).__name__}: {e}")
     return store
+
+
+def load_strict() -> dict:
+    """同 load()，但读取失败时抛 KeystoreReadError（而不是返回失败占位库）。"""
+    store = load()
+    if load_failed(store):
+        raise KeystoreReadError(getattr(store, "reason", "") or "密钥库读取失败")
+    return store
+
+
+def update(mutator):
+    """在 _SAVE_LOCK 内完成完整 load → mutate → save，返回写回的库。
+
+    mutator(store) 原地修改（或返回新 dict 替换）。若加载失败抛
+    KeystoreReadError，绝不把空库覆盖写回清空历史密钥。
+    """
+    with _SAVE_LOCK:
+        store = load_strict()
+        result = mutator(store)
+        if isinstance(result, dict):
+            store = result
+        save(store)
+        return store
 
 
 def save(store: dict) -> None:
@@ -239,7 +349,8 @@ def save(store: dict) -> None:
     p = store_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     # 序列化/DPAPI 加密放在建临时文件之前：失败时不留下任何残留
-    payload = _protect(json.dumps(store, ensure_ascii=False).encode("utf-8"))
+    payload = _protect(json.dumps(store, ensure_ascii=False).encode("utf-8"),
+                       target=p)
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent),
                                     prefix=p.name + ".", suffix=".tmp")
     try:

@@ -344,24 +344,24 @@ class TestBackupJobOkFlag(IsolatedRootCase):
     """P2-9：report.ok=False 时任务必须失败并带 error，不再报"备份完成"。"""
 
     def test_job_marks_failure_when_report_not_ok(self):
-        from siwx import server
-        old = dict(server._backup_job)
+        from siwx import api_media_backup
+        old = dict(api_media_backup._backup_job)
         logs = []
         try:
-            server._backup_job.update({"running": True, "done": False, "ok": True,
-                                       "logs": [], "report": None, "error": None})
+            api_media_backup._backup_job.update({"running": True, "done": False, "ok": True,
+                                                 "logs": [], "report": None, "error": None})
             with mock.patch("siwx.media_backup.backup_all",
                             return_value={"ok": False,
                                           "error": "未找到媒体目录（msg/attach、"
                                                    "msg/video、msg/file 均不存在）"}):
-                server._run_media_backup(ACCOUNT, self.tmp / "out", logs.append)
-            self.assertFalse(server._backup_job["ok"])
-            self.assertIn("未找到媒体目录", server._backup_job["error"])
+                api_media_backup._run_media_backup(ACCOUNT, self.tmp / "out", logs.append)
+            self.assertFalse(api_media_backup._backup_job["ok"])
+            self.assertIn("未找到媒体目录", api_media_backup._backup_job["error"])
             self.assertTrue(any("备份失败" in m for m in logs), logs)
-            self.assertTrue(server._backup_job["done"])
+            self.assertTrue(api_media_backup._backup_job["done"])
         finally:
-            server._backup_job.clear()
-            server._backup_job.update(old)
+            api_media_backup._backup_job.clear()
+            api_media_backup._backup_job.update(old)
 
 
 class TestBackupCancelStopsWxgf(IsolatedRootCase):

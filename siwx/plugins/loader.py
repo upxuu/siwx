@@ -20,14 +20,21 @@ import hashlib
 import importlib.util
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
 
 from siwx import logger as log
+from siwx import paths as _paths
 from siwx.plugins import report as _report
 
 _SKIP_PREFIX = ("_", ".")
+
+# 串行化 ensure_loaded / load_all（含 reset=True 的清空+重载窗口），避免并发入口
+# 在"已加载"标志翻转前后各加载一遍导致 hook 重复注册。可重入：ensure_loaded
+# 持锁做双重检查后会再次调用 load_all。
+_LOAD_LOCK = threading.RLock()
 
 # 关闭插件加载的开关：SIWX_NO_PLUGINS=1 时视为"零插件"宿主。
 # 用于回归测试与排障（隔离用户已安装插件对宿主行为的影响）。
@@ -41,11 +48,8 @@ def plugins_enabled() -> bool:
 
 
 def plugins_root() -> Path:
-    """用户级插件目录。"""
-    base = (os.environ.get("LOCALAPPDATA")
-            or os.environ.get("USERPROFILE")
-            or ".")
-    return Path(base) / "stories-in-wx" / "plugins"
+    """用户级插件目录（统一走 paths.data_dir()，支持 SIWX_DATA_DIR 与跨平台路径）。"""
+    return _paths.data_dir() / "plugins"
 
 
 def ensure_root() -> Path:
@@ -84,6 +88,32 @@ def _iter_candidates(root: Path) -> list:
     return out
 
 
+def iter_disabled(root: Path = None) -> list:
+    """已禁用的插件（加载器 `.disabled` 跳过约定的另一面）。
+
+    返回 [(name, path)]：单文件 `<name>.py.disabled` 与包目录
+    `<name>.disabled/` 两种形态。供 API 层把禁用态插件也列出来，
+    用户才有地方点「启用」。
+    """
+    root = root or plugins_root()
+    if not root.is_dir():
+        return []
+    out = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return out
+    for p in entries:
+        name = p.name
+        if name.startswith(_SKIP_PREFIX) or name == "__pycache__":
+            continue
+        if p.is_file() and name.endswith(".py.disabled"):
+            out.append((name[: -len(".py.disabled")], p))   # 还原为插件名
+        elif p.is_dir() and name.endswith(".disabled"):
+            out.append((name[: -len(".disabled")], p))
+    return out
+
+
 def _module_name(kind: str, name: str, path: Path) -> str:
     """生成唯一模块名，避免与 sys.modules 中同名包冲突。"""
     digest = hashlib.md5(str(path).encode("utf-8")).hexdigest()[:8]
@@ -91,10 +121,14 @@ def _module_name(kind: str, name: str, path: Path) -> str:
 
 
 def _pages_dir_for(kind: str, name: str, path: Path) -> str:
-    """插件页面资源目录：包插件用 <pkg>/pages，单文件用 <file>.pages/。"""
+    """插件页面资源目录：包插件用 <pkg>/pages，单文件用 <file>.pages/。
+
+    包插件没有 pages/ 子目录时返回空串（禁止回退包根：包根里是 __init__.py
+    与插件源码，把它当静态目录服务等于把源码暴露给 HTTP）。
+    """
     if kind == "pkg":
         cand = path / "pages"
-        return str(cand) if cand.is_dir() else str(path)
+        return str(cand) if cand.is_dir() else ""
     cand = path.parent / f"{name}.pages"
     return str(cand) if cand.is_dir() else ""
 
@@ -127,7 +161,7 @@ def _load_module(kind: str, name: str, path: Path):
     try:
         mod.__siwx_pages_dir__ = _pages_dir_for(kind, name, path)
     except Exception:
-        pass
+        pass  # 元信息注入失败不影响已加载模块（缺失时按空目录处理）
     return mod
 
 
@@ -182,61 +216,93 @@ def _apply_module(mod, registry, rep: _report.PluginLoadReport, hint: str) -> bo
     return True
 
 
+def _reset_registry_state(registry) -> None:
+    """彻底清空注册表与已装载的插件模块（reset=True 专用）。
+
+    只清空 namespace 不够：metas / report / sys.modules 里的 siwx_plugin_*
+    残留都会让重载后的状态与新磁盘内容不一致。
+    """
+    for ns in vars(registry).values():
+        if hasattr(ns, "items") and isinstance(getattr(ns, "items"), list):
+            ns.items = []
+        if hasattr(ns, "_breaker"):
+            ns._breaker.clear()
+        if hasattr(ns, "_stuck"):
+            ns._stuck.clear()
+        if hasattr(ns, "_skip_log_ts"):
+            ns._skip_log_ts.clear()
+        if hasattr(ns, "_stuck_log_ts"):
+            ns._stuck_log_ts = 0.0
+    registry.metas.clear()
+    registry.report = None
+    registry._loaded = False
+    for mod_name in [n for n in sys.modules if n.startswith("siwx_plugin_")]:
+        sys.modules.pop(mod_name, None)
+
+
 def load_all(reset: bool = False) -> _report.PluginLoadReport:
     """扫描并加载全部插件（幂等）。返回加载报告。"""
     from siwx.plugins.registry import registry
 
-    if registry.is_loaded() and not reset:
-        return registry.report or _report.PluginLoadReport()
+    with _LOAD_LOCK:
+        if registry.is_loaded() and not reset:
+            return registry.report or _report.PluginLoadReport()
 
-    rep = _report.PluginLoadReport()
+        if reset:
+            _reset_registry_state(registry)
 
-    if not plugins_enabled():
+        rep = _report.PluginLoadReport()
+
+        if not plugins_enabled():
+            registry.report = rep
+            registry._loaded = True
+            log.info("plugin", f"插件加载已通过 {_NO_PLUGINS_ENV} 关闭（零插件模式）")
+            return rep
+
+        root = ensure_root()
         registry.report = rep
+        candidates = _iter_candidates(root)
+
+        if not candidates:
+            registry._loaded = True
+            log.detailed("plugin", f"插件目录为空: {root}")
+            return rep
+
+        log.info("plugin", f"发现 {len(candidates)} 个插件候选（{root}）")
+        for kind, path, name in candidates:
+            t0 = time.perf_counter()
+            try:
+                mod = _load_module(kind, name, path)
+            except Exception as e:          # 插件 import 期异常隔离；KeyboardInterrupt 等放行
+                rep.add_error(name, "import", e)
+                log.error("plugin", f"{name} 导入失败，已跳过: {type(e).__name__}: {e}")
+                # 单行 error 无堆栈难以定位（插件顶层做重活/依赖缺失都长一样）
+                log.detailed(f"plugin:{name}", f"导入堆栈:\n{traceback.format_exc(limit=3)}")
+                continue
+            t_import = time.perf_counter()
+            ok = False
+            try:
+                ok = bool(_apply_module(mod, registry, rep, name))
+            except Exception as e:          # 同上：只隔离普通异常，SystemExit/KeyboardInterrupt 放行
+                rep.add_error(name, "register", e)
+                log.error("plugin", f"{name} 注册异常，已跳过: {e}")
+            # 逐插件计时 + 成功埋点（import 慢常见于插件顶层做重活，分段计时定位）
+            ms_total = (time.perf_counter() - t0) * 1000
+            ms_import = (t_import - t0) * 1000
+            if ok:
+                st = next((s for s in rep.statuses if s.name == name), None)
+                log.detailed(f"plugin:{name}",
+                             f"加载成功 version={getattr(st, 'version', '?')} "
+                             f"耗时={ms_total:.1f}ms (import {ms_import:.1f}ms) "
+                             f"hooks={getattr(st, 'hooks', {})}")
+                # 审计 A1：插件 = 用户全权限任意代码，来源必须始终可见。
+                # 无历史比对能力（不做持久化状态），退化为每个成功加载的插件
+                # 打一条 info 带来源路径，供日志页/排障时核对插件出处。
+                log.info("plugin", f"已加载插件 {name} 来源: {path}")
+
         registry._loaded = True
-        log.info("plugin", f"插件加载已通过 {_NO_PLUGINS_ENV} 关闭（零插件模式）")
+        log.info("plugin", rep.summary())
         return rep
-
-    root = ensure_root()
-    registry.report = rep
-    candidates = _iter_candidates(root)
-
-    if not candidates:
-        registry._loaded = True
-        log.detailed("plugin", f"插件目录为空: {root}")
-        return rep
-
-    log.info("plugin", f"发现 {len(candidates)} 个插件候选（{root}）")
-    for kind, path, name in candidates:
-        t0 = time.perf_counter()
-        try:
-            mod = _load_module(kind, name, path)
-        except BaseException as e:          # 插件 import 期任何异常都不外泄
-            rep.add_error(name, "import", e)
-            log.error("plugin", f"{name} 导入失败，已跳过: {type(e).__name__}: {e}")
-            # 单行 error 无堆栈难以定位（插件顶层做重活/依赖缺失都长一样）
-            log.detailed(f"plugin:{name}", f"导入堆栈:\n{traceback.format_exc(limit=3)}")
-            continue
-        t_import = time.perf_counter()
-        ok = False
-        try:
-            ok = bool(_apply_module(mod, registry, rep, name))
-        except BaseException as e:
-            rep.add_error(name, "register", e)
-            log.error("plugin", f"{name} 注册异常，已跳过: {e}")
-        # 逐插件计时 + 成功埋点（import 慢常见于插件顶层做重活，分段计时定位）
-        ms_total = (time.perf_counter() - t0) * 1000
-        ms_import = (t_import - t0) * 1000
-        if ok:
-            st = next((s for s in rep.statuses if s.name == name), None)
-            log.detailed(f"plugin:{name}",
-                         f"加载成功 version={getattr(st, 'version', '?')} "
-                         f"耗时={ms_total:.1f}ms (import {ms_import:.1f}ms) "
-                         f"hooks={getattr(st, 'hooks', {})}")
-
-    registry._loaded = True
-    log.info("plugin", rep.summary())
-    return rep
 
 
 def ensure_loaded() -> _report.PluginLoadReport:
@@ -245,7 +311,11 @@ def ensure_loaded() -> _report.PluginLoadReport:
 
     if registry.is_loaded():
         return registry.report or _report.PluginLoadReport()
-    return load_all()
+    with _LOAD_LOCK:
+        # 双重检查：等锁期间其它线程可能已完成加载
+        if registry.is_loaded():
+            return registry.report or _report.PluginLoadReport()
+        return load_all()
 
 
 def discover_entrypoints() -> list:

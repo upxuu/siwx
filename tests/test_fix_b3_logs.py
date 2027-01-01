@@ -27,46 +27,46 @@ class TestLogItemLevel(unittest.TestCase):
     """`_log_item_level`：结构化轨取元组，文件轨解析前缀，其余空串。"""
 
     def setUp(self):
-        from siwx import server
-        self.server = server
+        from siwx import log_view
+        self.log_view = log_view
 
     def test_structured_level_from_tuple(self):
         self.assertEqual(
-            self.server._log_item_level([TS, "DEBUG", "api", "x"]), "DEBUG")
+            self.log_view._log_item_level([TS, "DEBUG", "api", "x"]), "DEBUG")
         self.assertEqual(
-            self.server._log_item_level([TS, "info", "api", "x"]), "INFO")
+            self.log_view._log_item_level([TS, "info", "api", "x"]), "INFO")
 
     def test_file_track_level_parsed(self):
         line = "2026-10-23 12:00:00 [DEBUG] siwx: [api] x"
-        self.assertEqual(self.server._log_item_level([TS, line]), "DEBUG")
+        self.assertEqual(self.log_view._log_item_level([TS, line]), "DEBUG")
 
     def test_file_track_level_with_millis(self):
         line = "2026-10-23 12:00:00,123 [WARN] siwx: [api] x"
-        self.assertEqual(self.server._log_item_level([TS, line]), "WARN")
+        self.assertEqual(self.log_view._log_item_level([TS, line]), "WARN")
 
     def test_unparseable_text_returns_empty(self):
         self.assertEqual(
-            self.server._log_item_level([TS, "没有任何级别前缀的文本"]), "")
-        self.assertEqual(self.server._log_item_level([]), "")
+            self.log_view._log_item_level([TS, "没有任何级别前缀的文本"]), "")
+        self.assertEqual(self.log_view._log_item_level([]), "")
 
     def test_mcp_text_not_misdetected(self):
         # MCP 轨条目带 "[MCP] " 前缀，文件轨正则不命中 → 空串（不过滤）
         line = "[MCP] 2026-10-23 12:00:00 [DEBUG] mcp-text-marker"
-        self.assertEqual(self.server._log_item_level([TS, line]), "")
+        self.assertEqual(self.log_view._log_item_level([TS, line]), "")
 
 
 class TestMergedLogsRoughFilter(unittest.TestCase):
     """`_merged_logs` 按级别过滤 DEBUG；切换模式后同一进程内立即生效。"""
 
     def setUp(self):
-        from siwx import logger as log, server
-        self.log, self.server = log, server
+        from siwx import jobs, log_view, logger as log
+        self.log, self.log_view = log, log_view
         self._old_level = log.get_level()
         self.addCleanup(log.set_level, self._old_level)
 
-        self._old_ring = server._LOG_RING
-        server._LOG_RING = [[TS + 5000, "ring-info-marker"]]
-        self.addCleanup(setattr, server, "_LOG_RING", self._old_ring)
+        self._old_ring = jobs._LOG_RING
+        jobs._LOG_RING = [[TS + 5000, "ring-info-marker"]]
+        self.addCleanup(setattr, jobs, "_LOG_RING", self._old_ring)
 
         file_debug = "2026-10-23 12:00:00,123 [DEBUG] siwx: [api] file-dbg-marker"
         file_info = "2026-10-23 12:00:01 [INFO] siwx: [api] file-info-marker"
@@ -75,7 +75,7 @@ class TestMergedLogsRoughFilter(unittest.TestCase):
             ("_tail_app_log", [[TS, file_debug], [TS + 1000, file_info]]),
             ("_tail_mcp_log", [[TS + 2000, mcp_text]]),
         ):
-            p = mock.patch.object(server, target, return_value=value)
+            p = mock.patch.object(log_view, target, return_value=value)
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.object(log, "get_logs", return_value=[
@@ -86,8 +86,8 @@ class TestMergedLogsRoughFilter(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def _texts(self):
-        return [self.server._log_item_text(it)
-                for it in self.server._merged_logs(100)]
+        return [self.log_view._log_item_text(it)
+                for it in self.log_view._merged_logs(100)]
 
     def test_rough_hides_debug_on_both_tracks(self):
         self.log.set_level(self.log.LogLevel.ROUGH)
@@ -124,28 +124,28 @@ class TestJobCancelModeGuard(IsolatedRootCase):
 
     def setUp(self):
         super().setUp()
-        from siwx import server
-        self.server = server
+        from siwx import jobs, server
+        self.jobs = jobs
         self.client = server.app.test_client()
-        self._saved_job = dict(server._job)
-        self._saved_event = server._cancel_event.is_set()
-        server._cancel_event.clear()
+        self._saved_job = dict(jobs._job)
+        self._saved_event = jobs._cancel_event.is_set()
+        jobs._cancel_event.clear()
         # 取消成功的分支会写任务日志/文件日志；测试只关心事件与响应
-        p = mock.patch.object(server, "_log")
+        p = mock.patch.object(jobs, "_log")
         self._log_mock = p.start()
         self.addCleanup(p.stop)
 
     def tearDown(self):
-        self.server._job.clear()
-        self.server._job.update(self._saved_job)
+        self.jobs._job.clear()
+        self.jobs._job.update(self._saved_job)
         if self._saved_event:
-            self.server._cancel_event.set()
+            self.jobs._cancel_event.set()
         else:
-            self.server._cancel_event.clear()
+            self.jobs._cancel_event.clear()
         super().tearDown()
 
     def _set_job(self, mode, running=True):
-        self.server._job.update({
+        self.jobs._job.update({
             "running": running, "mode": mode, "done": False, "ok": False,
             "logs": [], "report": None, "error": None,
             "progress": {"pct": 0, "msg": ""},
@@ -157,7 +157,7 @@ class TestJobCancelModeGuard(IsolatedRootCase):
             r = self.client.post("/api/job/cancel", json=body)
             self.assertEqual(r.status_code, 409, body)
             self.assertFalse(r.get_json()["cancelling"])
-            self.assertFalse(self.server._cancel_event.is_set())
+            self.assertFalse(self.jobs._cancel_event.is_set())
 
     def test_mismatched_mode_rejected_without_cancel(self):
         self._set_job("export")
@@ -167,7 +167,7 @@ class TestJobCancelModeGuard(IsolatedRootCase):
         self.assertFalse(body["cancelling"])
         self.assertEqual(body["error"],
                          "当前运行的是 export 任务，不是本页面发起的任务")
-        self.assertFalse(self.server._cancel_event.is_set(),
+        self.assertFalse(self.jobs._cancel_event.is_set(),
                          "模式不匹配时不得置位取消事件")
 
     def test_matching_mode_cancels(self):
@@ -175,7 +175,7 @@ class TestJobCancelModeGuard(IsolatedRootCase):
         r = self.client.post("/api/job/cancel", json={"mode": "export"})
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.get_json()["cancelling"])
-        self.assertTrue(self.server._cancel_event.is_set())
+        self.assertTrue(self.jobs._cancel_event.is_set())
 
     def test_bodyless_cancel_keeps_legacy_behavior(self):
         # 旧客户端/脚本不带 body：不核对模式，保持原行为
@@ -183,14 +183,14 @@ class TestJobCancelModeGuard(IsolatedRootCase):
         r = self.client.post("/api/job/cancel")
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.get_json()["cancelling"])
-        self.assertTrue(self.server._cancel_event.is_set())
+        self.assertTrue(self.jobs._cancel_event.is_set())
 
     def test_empty_job_mode_does_not_block_cancel(self):
         # 运行中任务没记 mode（旧路径）：无从核对，不拦
         self._set_job("")
         r = self.client.post("/api/job/cancel", json={"mode": "convert"})
         self.assertEqual(r.status_code, 200)
-        self.assertTrue(self.server._cancel_event.is_set())
+        self.assertTrue(self.jobs._cancel_event.is_set())
 
 
 if __name__ == "__main__":

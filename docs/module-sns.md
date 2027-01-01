@@ -271,7 +271,7 @@ SnsDataItem
 ### 3.2.1 卡片类动态 —— `card` 字段（⭐ 2026-09-30 新增）
 
 **最重要的实测结论：XML 里根本不存在 `<appmsg>` 节点。**
-卡片元数据是 `<ContentObject>` 的**直接子元素**。早期文档（含 `sns-todo.md` 初版）
+卡片元数据是 `<ContentObject>` 的**直接子元素**。早期文档（含 `docs/archive/sns-todo.md` 初版）
 假设的 `appmsg/title`、`appmsg/url`、`appmsg/appname`、`appmsg/musicUrl` 路径**全部不存在**，
 照抄会得到全空的卡片。
 
@@ -555,7 +555,7 @@ python scripts/diag_sns_cdn.py <账号目录名> 300 60
 ## 相关文档
 
 - `docs/sns-implementation-guide.md` — **实施指南**（推进用，含待办清单）
-- `docs/sns-research-2026-09-29.md` — 完整研究记录（30 轮实验原始数据）
+- `docs/archive/sns-research-2026-09-29.md` — 完整研究记录（30 轮实验原始数据）
 - `scripts/sns_card_probe.py` — **卡片 XML 探针**（改卡片相关代码前先跑它 dump 真实结构）
 - `docs/media-decryption-principles.md` — 聊天媒体的 V2 解密（**另一套体系**）
 - `docs/module-media.md` — 媒体模块（本地缓存解密）

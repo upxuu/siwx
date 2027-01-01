@@ -6,7 +6,7 @@
 ## 为什么不用微信本地缓存
 
 微信**不落盘**「动态 → 本地缓存文件名」的映射（该映射只在客户端内存里）。
-实测证据（见 docs/sns-research-2026-09-29.md）：
+实测证据（见 docs/archive/sns-research-2026-09-29.md）：
 - 缓存文件名与 XML 的 ``url@md5`` 属性**统计独立**（前 4 位重合 113 vs 随机期望 114.61）
 - 32 个解密库 / 596 张表全字段零命中
 - 本地缓存只覆盖 **19%** 的图片（微信只缓存浏览过的）
@@ -44,6 +44,9 @@ import logging
 import os
 import re
 import ssl
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -118,14 +121,29 @@ _CDN_SUFFIXES = ("qpic.cn", "qlogo.cn", "video.qq.com", "tc.qq.com",
 
 
 def is_wechat_cdn(url: str) -> bool:
-    """URL 是否属于微信/腾讯 CDN（媒体可下载域）。"""
-    if not url:
+    """URL 是否属于微信/腾讯 CDN（媒体可下载域）。
+
+    严格解析：只接受 http/https、拒绝 userinfo（user@host）、反斜杠与
+    控制字符，且 host 直接取 urlsplit().hostname。防
+    ``https://evil.com\\@mmsns.qpic.cn`` / ``ftp://mmsns.qpic.cn`` 这类
+    解析歧义绕过（旧实现手工 split netloc，反斜杠/多 @ 场景会被骗过）。"""
+    if not isinstance(url, str) or not url:
+        return False
+    if "\\" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
         return False
     try:
-        host = urlsplit(url).netloc.split("@")[-1].rsplit(":", 1)[0].lower()
+        u = urlsplit(url)
     except ValueError:
         return False
+    if u.scheme.lower() not in ("http", "https"):
+        return False
+    if u.username is not None or u.password is not None:
+        return False
+    host = u.hostname
     if not host:
+        return False
+    host = host.rstrip(".").lower()
+    if not host or "@" in host or any(ch.isspace() for ch in host):
         return False
     return any(host == s or host.endswith("." + s) for s in _CDN_SUFFIXES)
 
@@ -203,19 +221,81 @@ def cache_key(url: str) -> str:
 
 # ── 下载 ────────────────────────────────────────────────────────────
 
+# 审计 D2：单次下载的字节上限。CDN 返回异常超大响应（或被篡改）时，
+# 不再把整包读进内存——超限立即失败，reason=too-large。
+MAX_MEDIA_BYTES = 512 * 1024 * 1024
+# 解压后字节上限（防 gzip/deflate 压缩炸弹把内存打爆；与下载上限同口径）
+MAX_DECOMPRESS_BYTES = MAX_MEDIA_BYTES
+# 审计 D1：sns_media 磁盘缓存总预算。与 media/ 的 128MB（_IMG_CACHE_MAX_BYTES）
+# 是两套口径：那边保的是进程 RSS（聊天图片解码后的内存 LRU），这里保的是磁盘
+# 占用；朋友圈媒体含视频，单文件就可达数百 MB，磁盘预算放 512MB。
+SNS_MEDIA_CACHE_MAX_BYTES = 512 * 1024 * 1024
+# 审计 D2：超过该大小的成功结果不再整包塞进 HTTP 响应体，改由
+# /api/sns/media 走缓存文件 send_file(conditional=True) 流式吐出
+# （大视频整包 Response 会把文件按在内存里直到客户端传完）。
+MEDIA_INLINE_MAX_BYTES = 8 * 1024 * 1024
+# 网络读与文件分块解密的块大小
+_DOWNLOAD_CHUNK = 1024 * 1024
+
+
+class MediaTooLargeError(Exception):
+    """审计 D2：响应体超过 MAX_MEDIA_BYTES。``size`` 为已读到的字节数。"""
+
+    def __init__(self, size: int):
+        self.size = size
+        super().__init__(f"媒体超过 {MAX_MEDIA_BYTES // 1048576}MB 下载上限")
+
+
+class OffsiteRedirectError(Exception):
+    """审计 D3：重定向落地到非微信 CDN 域（fetch_media 转成 reason=offsite-redirect）。"""
+
+    def __init__(self, url: str):
+        self.url = url
+        super().__init__(f"重定向离开微信 CDN：{safe_url(url)}")
+
+
+class _CDNRedirectGuard(urllib.request.HTTPRedirectHandler):
+    """审计 D3：urlopen 默认跟随重定向且不复校落地 host。
+
+    is_wechat_cdn() 只校验了请求 URL 本身；CDN 一旦 302 到外域，下载就会
+    跟出去。这里在每次跳转前对新 URL 复跑白名单，不过则抛 OffsiteRedirectError。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_wechat_cdn(newurl):
+            raise OffsiteRedirectError(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _bounded_zlib(raw: bytes, wbits: int, limit: int) -> bytes:
+    """zlib 流式解压但输出不超过 limit 字节；超限抛 MediaTooLargeError。"""
+    obj = zlib.decompressobj(wbits)
+    out = obj.decompress(raw, limit + 1)
+    if len(out) > limit or obj.unconsumed_tail:
+        raise MediaTooLargeError(limit + 1)
+    tail = obj.flush()
+    if len(out) + len(tail) > limit:
+        raise MediaTooLargeError(limit + 1)
+    return out + tail
+
+
 def _decompress(raw: bytes, encoding: str | None) -> bytes:
     if not encoding:
         return raw
     enc = encoding.lower()
+    limit = MAX_DECOMPRESS_BYTES
     try:
         if "gzip" in enc:
-            return gzip.decompress(raw)
+            return _bounded_zlib(raw, 16 + zlib.MAX_WBITS, limit)
         if "deflate" in enc:
             try:
-                return zlib.decompress(raw)
+                return _bounded_zlib(raw, zlib.MAX_WBITS, limit)
             except zlib.error:
-                return zlib.decompress(raw, -zlib.MAX_WBITS)
-    except (OSError, zlib.error):
+                return _bounded_zlib(raw, -zlib.MAX_WBITS, limit)
+    except MediaTooLargeError:
+        # 压缩炸弹：不是"解压失败按原始数据处理"，必须显式失败
+        raise
+    except (OSError, zlib.error, EOFError):
         # 审计 §4.7 方案①：解压失败静默 return raw，之后会被误报成 undecodable；
         # 至少在日志里留个真实方向（_decompress 不持有 url 上下文，按时间戳对照）
         try:
@@ -228,8 +308,38 @@ def _decompress(raw: bytes, encoding: str | None) -> bytes:
     return raw
 
 
-def fetch(url: str, timeout: float = 15.0, ctx=None) -> tuple[bytes, dict]:
-    """下载 URL，返回 (body, headers)。body 已解压。"""
+def _cdn_opener(ctx):
+    """仅允许 HTTP/HTTPS 链路的 opener（移除 build_opener 默认补的
+    FileHandler/FTPHandler/DataHandler，防 file:// 等本地协议被代理触发）。"""
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
+        _CDNRedirectGuard())
+    handle_open = getattr(opener, "handle_open", None)
+    if isinstance(handle_open, dict):
+        for proto in ("file", "ftp", "data"):
+            handle_open.pop(proto, None)
+    handlers = getattr(opener, "handlers", None)
+    if isinstance(handlers, list):
+        bad = tuple(c for c in (
+            getattr(urllib.request, n, None)
+            for n in ("FileHandler", "FTPHandler", "DataHandler"))
+            if isinstance(c, type))
+        opener.handlers = [h for h in handlers if not isinstance(h, bad)]
+    return opener
+
+
+def fetch(url: str, timeout: float = 15.0, ctx=None,
+          dest: "str | os.PathLike | None" = None):
+    """下载 URL，返回 (body, headers)。body 已解压。
+
+    审计 D2：响应体按 ``_DOWNLOAD_CHUNK`` 分块读取（累计超过
+    ``MAX_MEDIA_BYTES`` 抛 MediaTooLargeError），不再无条件整包 read；
+    审计 D3：重定向由 ``_CDNRedirectGuard`` 逐跳复校域名。
+
+    ``dest`` 给定且响应未压缩时，分块流式落盘到该文件（返回 (None, headers)），
+    避免大文件在内存里同时存在 chunks 列表 + 拼接结果的双倍峰值；有
+    content-encoding 时受限解压后写盘（仍受 MAX_MEDIA_BYTES 约束）。"""
     # 曾默认关闭 TLS 校验（check_hostname=False + CERT_NONE），生产链路
     # （/api/sns/media、/api/sns/emoji、贴纸、朋友圈导出）全走这里 —— 中间人
     # 可替换 CDN 返回的任意字节。create_default_context() 本身就校验证书，
@@ -237,10 +347,50 @@ def fetch(url: str, timeout: float = 15.0, ctx=None) -> tuple[bytes, dict]:
     if ctx is None:
         ctx = ssl.create_default_context()
     req = urllib.request.Request(url, headers=DEFAULT_HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        raw = resp.read()
+    # build_opener 传入自定义 HTTPSHandler(context=ctx) 保持既有 TLS 校验；
+    # _CDNRedirectGuard 是 HTTPRedirectHandler 的子类，会顶掉默认的跟随器。
+    opener = _cdn_opener(ctx)
+    with opener.open(req, timeout=timeout) as resp:
         headers = {k.lower(): v for k, v in resp.headers.items()}
-    return _decompress(raw, headers.get("content-encoding")), headers
+        # Content-Length 保险丝：声明就超限的直接拒，不白下几百 MB
+        cl = headers.get("content-length", "")
+        if cl.isdigit() and int(cl) > MAX_MEDIA_BYTES:
+            raise MediaTooLargeError(int(cl))
+        enc = headers.get("content-encoding")
+        if dest is not None and not enc:
+            # 流式落盘：逐块写文件，内存峰值只有一个 chunk
+            total = 0
+            with open(dest, "wb") as fout:
+                while True:
+                    chunk = resp.read(_DOWNLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_MEDIA_BYTES:
+                        raise MediaTooLargeError(total)
+                    fout.write(chunk)
+            return None, headers
+        buf = bytearray()
+        total = 0
+        while True:
+            chunk = resp.read(_DOWNLOAD_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_MEDIA_BYTES:
+                raise MediaTooLargeError(total)
+            buf.extend(chunk)
+    body = _decompress(bytes(buf), enc)
+    if dest is not None:
+        with open(dest, "wb") as fout:
+            fout.write(body)
+        return None, headers
+    return body, headers
+
+
+# 保存原始 fetch 引用：fetch_media 仅当 fetch 未被测试/调用方替换时才走
+# 流式落盘分支（替换后的 fake fetch 仍按既有 (body, headers) 契约工作）。
+_ORIGINAL_FETCH = fetch
 
 
 # ── 解密 ────────────────────────────────────────────────────────────
@@ -252,6 +402,67 @@ def decrypt_isaac(data: bytes, key: str | int) -> bytes:
     """
     ks = isaac.keystream(int(str(key).strip()), len(data))
     return bytes(a ^ b for a, b in zip(data, ks))
+
+
+def _replace_with_retry(src, dst, attempts: int = 5) -> None:
+    """os.replace 原子替换；Windows 上并发替换同一目标偶发共享冲突时重试。"""
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as e:
+            last = e
+            if os.name != "nt" or i == attempts - 1:
+                raise
+            time.sleep(0.01 * (i + 1))
+    if last is not None:   # pragma: no cover - 循环已 raise
+        raise last
+
+
+def decrypt_isaac_file(src, dst, key: str | int):
+    """审计 D2：大文件按块解密 ``src`` → ``dst``，密钥流与明文不整包入内存。
+
+    与 decrypt_isaac 逐字节一致：``Isaac64.keystream`` 每次调用按 8 字节
+    取数、**丢弃 u64 尾部余量**，分块调用会错位——这里按序消费同一个
+    实例并用缓冲区把未用完的密钥流接到下一块（有测试钉死逐字节一致）。
+    成功后原子改名落 ``dst``；失败清理临时文件后原样抛出。
+    """
+    it = isaac.Isaac64(int(str(key).strip()))
+    ks_buf = bytearray()
+
+    def _ks(n: int) -> bytes:
+        # 注意用 extend 而不是 +=：后者是赋值语句，会把闭包变量 ks_buf
+        # 变成 _ks 的局部名，触发 UnboundLocalError（回归测试抓过）
+        while len(ks_buf) < n:
+            ks_buf.extend(it.next_u64().to_bytes(8, "big"))
+        out = bytes(ks_buf[:n])
+        del ks_buf[:n]
+        return out
+
+    src, dst = Path(src), Path(dst)
+    tmp = None
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # 唯一临时名（mkstemp）防并发解密同一 dst 时互相覆盖/截断
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(dst.parent), prefix=dst.name + ".", suffix=".part")
+        tmp = Path(tmp_name)
+        with open(src, "rb") as fin, os.fdopen(fd, "wb") as fout:
+            while True:
+                chunk = fin.read(_DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                fout.write(bytes(a ^ b for a, b in zip(chunk, _ks(len(chunk)))))
+        _replace_with_retry(tmp_name, dst)
+    except BaseException:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass  # 临时文件清理失败不追：原异常照抛，残留碎片由缓存淘汰兜底
+        raise
+    return dst
 
 
 # 微信对 CDN 视频（snsvideodownload / encfilekey 类）只加密前 128KB，其余是明文。
@@ -288,7 +499,7 @@ def _aes_gcm_key_tries(aes_key: str):
         try:
             tries.append(bytes.fromhex(hexs[:32]))
         except ValueError:
-            pass
+            pass  # 非偶数长度等非法 hex：跳过该候选，后面还有纯文本候选
         tries.append(hexs[:32].encode())
     if len(aes_key) >= 16:
         tries.append(aes_key.encode()[:16])
@@ -299,7 +510,7 @@ def _aes_gcm_key_tries(aes_key: str):
         if len(b) >= 16:
             tries.append(b[:16])
     except Exception:
-        pass
+        pass  # 不是合法 base64：跳过该候选形态，密钥尝试列表照常返回
     # 去重保序
     seen, out = set(), []
     for k in tries:
@@ -336,7 +547,7 @@ def decrypt_emoji_aes(enc: bytes, aes_key: str) -> bytes | None:
                 if detect_mime(d)[0]:
                     return d
             except Exception:
-                pass
+                pass  # 两种解压都失败：按未压缩原文返回
         return pt
 
     keys = _aes_gcm_key_tries(aes_key)
@@ -360,19 +571,87 @@ def decrypt_emoji_aes(enc: bytes, aes_key: str) -> bytes | None:
 
 # ── 磁盘缓存 ────────────────────────────────────────────────────────
 
+# 审计 D1：enforce 的节流状态。同一目录两次全量扫描的最小间隔（秒）——
+# 读路径零开销，只有写入后才可能触发扫描，避免导出逐张落盘时 O(n²) stat。
+_ENFORCE_INTERVAL = 60.0
+_ENFORCE_LOCK = threading.Lock()
+_ENFORCE_LAST: "dict[str, float]" = {}
+
+
+def _sns_cache_enforce(cache_dir, max_bytes: int = SNS_MEDIA_CACHE_MAX_BYTES,
+                       force: bool = False) -> int:
+    """审计 D1：把 sns_media 目录淘汰到磁盘预算内（按 mtime LRU，旧者先删）。
+
+    递归扫描（emoji 子目录一并计入）；``.part`` 残片（崩溃留下的半截文件）
+    见一个删一个。单文件本身就超预算时保留最新一个文件——删无可删，
+    不能把刚下载的文件自己删掉。``force=True`` 跳过节流（测试与手动调用用）。
+
+    :return: 删除的文件数
+    """
+    d = Path(cache_dir)
+    if not d.is_dir():
+        return 0
+    key = str(d)
+    with _ENFORCE_LOCK:
+        if not force:
+            last = _ENFORCE_LAST.get(key)
+            if last is not None and time.monotonic() - last < _ENFORCE_INTERVAL:
+                return 0
+        _ENFORCE_LAST[key] = time.monotonic()
+    files: list[tuple[float, int, Path]] = []   # (mtime, size, path)
+    total = 0
+    try:
+        for p in d.rglob("*"):
+            if not p.is_file():
+                continue
+            if p.suffix == ".part":
+                try:
+                    p.unlink()
+                except OSError:
+                    pass  # 残片清不掉不影响预算统计，下次扫描再试
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue  # 并发删除的竞态：跳过该文件
+            files.append((st.st_mtime, st.st_size, p))
+            total += st.st_size
+    except OSError:
+        return 0  # 目录遍历失败（被并发清空等）：本轮放弃，等下次写入再扫
+    if total <= max_bytes:
+        return 0
+    files.sort()                                 # mtime 旧者在前
+    removed = 0
+    for _mtime, size, p in files[:-1]:           # 最新一个保底不删
+        if total <= max_bytes:
+            break
+        try:
+            p.unlink()
+        except OSError:
+            continue  # 被占用删不掉：跳过，尽力而为，下一轮再补
+        total -= size
+        removed += 1
+    return removed
+
+
 def _atomic_write(path: Path, data: bytes) -> bool:
-    """原子写：先写 .part 再 replace。"""
-    tmp = path.with_suffix(path.suffix + ".part")
+    """原子写：先写唯一临时文件（mkstemp）再 replace，防并发同名覆盖。"""
+    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=path.name + ".", suffix=".part")
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _replace_with_retry(tmp_name, path)
         return True
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass  # 临时文件清理失败不追：写盘失败已按 False 返回
         return False
 
 
@@ -464,7 +743,7 @@ def _log_media_failure(url: str, out: dict) -> None:
     """失败必须留痕 —— 这是「图挂了但日志里什么都没有」的根治点。
 
     日志页会 tail ``logs/siwx.log``，所以这里用标准 logging。
-    注意别写 "Not Found"：``server._tail_app_log`` 会过滤掉含该字样的行。
+    注意别写 "Not Found"：``log_view._tail_app_log`` 会过滤掉含该字样的行。
     """
     _file_log.warning(
         "[sns-media] 下载失败 reason=%s status=%s hosts_tried=%s got=%sB err=%s url=%s",
@@ -475,7 +754,7 @@ def _log_media_failure(url: str, out: dict) -> None:
 def _log_media_ok(url: str, out: dict, tid=None, idx=None) -> None:
     """成功不写文件日志（一次翻页几十张图，会把「运行日志」冲爆）。
 
-    走 ``siwx.logger.detailed``：只有用户把日志切到「详细模式」时才记录。
+    走 ``siwx.logger.detailed``：文件轨无条件记录，Debug 开关仅控环形缓冲/UI 展示。
     审计 §4.7（agent-6 修正）：成功记录本身已存在，缺的是 tid/idx 归属维度——
     由调用方传入，不在 sns_export 侧重复打一条。
     """
@@ -501,13 +780,17 @@ def fetch_media(url: str, key: str | int | None = None,
     :param cache_dir: 媒体缓存目录；命中缓存时不再访问网络
     :param hosts:     最多尝试几个域名（微信 CDN 域名可能部分失效）
     :param tid/idx:   归属动态与媒体序号（仅用于日志定位，可选）
-    :return: ``{ok, data, ext, mime, error, status, encrypted, cached,
-              reason, hosts_tried, got_bytes}``
+    :return: ``{ok, data, file, size, ext, mime, error, status, encrypted,
+              cached, reason, hosts_tried, got_bytes}``
+              超过 ``MEDIA_INLINE_MAX_BYTES`` 的大文件 ``data`` 为 None、
+              ``file`` 指向磁盘缓存文件（调用方走 send_file 流式发送）。
 
     失败时 ``reason`` 是**机器可读**的分类（``not-cdn`` / ``empty-url`` /
-    ``http-404`` / ``undecodable`` / ...），``error`` 是给人看的中文说明。
+    ``http-404`` / ``undecodable`` / ``too-large`` / ``offsite-redirect`` / ...），
+    ``error`` 是给人看的中文说明。
     """
-    out = {"ok": False, "data": None, "ext": None, "mime": None,
+    out = {"ok": False, "data": None, "file": None, "size": 0,
+           "ext": None, "mime": None,
            "error": None, "status": None, "encrypted": False, "cached": False,
            "reason": None, "hosts_tried": 0, "got_bytes": 0}
 
@@ -539,29 +822,158 @@ def fetch_media(url: str, key: str | int | None = None,
     candidates = _host_candidates(build_media_url(url, token))[: max(1, hosts)]
     first_http_err = None      # 第一次 HTTP 错误：比最后一个域名的错误更可信
     undecodable = None         # 下载成功但认不出内容（最可能的真实原因）
+    offsite = None             # 审计 D3：重定向被弹到非 CDN 域
+
+    def _unlink_tmp(*paths):
+        for p in paths:
+            if p is None:
+                continue
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:  # 临时文件清理失败不掩盖主流程异常
+                pass
+
     for target in candidates:
         out["hosts_tried"] += 1
+        # 首次下载流式落盘：仅 cache_dir 启用且 fetch 未被替换时走文件模式，
+        # 避免大响应在内存里 chunks+join 双倍峰值。
+        use_disk = bool(cache_dir) and fetch is _ORIGINAL_FETCH
+        body_path = None
+        body = None
+        headers = None
         try:
-            body, headers = fetch(target, timeout=timeout)
+            if use_disk:
+                Path(cache_dir).mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(cache_dir), prefix=f"{cache_key(url)}.", suffix=".raw")
+                os.close(fd)
+                body_path = Path(tmp_name)
+                ret_body, headers = fetch(target, timeout=timeout, dest=body_path)
+                if ret_body is not None:
+                    # 兼容：若 fetch 实现仍返回 body，则写回落盘文件
+                    body_path.write_bytes(ret_body)
+            else:
+                body, headers = fetch(target, timeout=timeout)
         except urllib.error.HTTPError as e:
+            _unlink_tmp(body_path)
             if first_http_err is None:
                 first_http_err = (e.code, f"HTTP {e.code}")
             continue
+        except MediaTooLargeError as e:
+            _unlink_tmp(body_path)
+            # 同一资源的镜像域名不会更小，换域名重试没有意义，直接失败
+            out["got_bytes"] = e.size
+            out.update(error=f"媒体超过 {MAX_MEDIA_BYTES // 1048576}MB 下载上限，已中止",
+                       reason="too-large")
+            _log_media_failure(url, out)
+            return out
+        except OffsiteRedirectError as e:
+            _unlink_tmp(body_path)
+            offsite = offsite or e     # 换个域名也许能成，先记下，试完统一上报
+            continue
         except Exception as e:  # noqa: BLE001
+            _unlink_tmp(body_path)
             if first_http_err is None:
                 first_http_err = (None, f"{type(e).__name__}: {e}")
             continue
 
-        out["got_bytes"] = len(body)
+        if body_path is not None:
+            try:
+                size = body_path.stat().st_size
+            except OSError:
+                _unlink_tmp(body_path)
+                if first_http_err is None:
+                    first_http_err = (None, "临时文件丢失")
+                continue
+            with open(body_path, "rb") as _hf:
+                head_bytes = _hf.read(65536)
+        else:
+            size = len(body)
+            head_bytes = body
+        out["got_bytes"] = size
         x_enc = str(headers.get("x-enc", "")).strip()
-        ext, mime = detect_mime(body)
+        ext, mime = detect_mime(head_bytes)
         need = (x_enc == "1" or ext is None) and has_key
         if need:
+            dec_tmp = None
             try:
-                body = decrypt_media(body, key)
+                if body_path is not None:
+                    # 文件模式：先判视频前 128KB 边界；非视频整文件分块解密
+                    if size > VIDEO_ENC_HEAD:
+                        with open(body_path, "rb") as _hf:
+                            enc_head = _hf.read(VIDEO_ENC_HEAD)
+                        dec_head = decrypt_isaac(enc_head, key)
+                        _, head_mime = detect_mime(dec_head)
+                        fd2, out_name = tempfile.mkstemp(
+                            dir=str(cache_dir),
+                            prefix=f"{cache_key(url)}.", suffix=".dec")
+                        dec_tmp = Path(out_name)
+                        if head_mime and head_mime.startswith("video"):
+                            # 视频后段明文：写解密头 + 原样追加尾部
+                            with os.fdopen(fd2, "wb") as fout, \
+                                    open(body_path, "rb") as fin:
+                                fout.write(dec_head)
+                                fin.seek(VIDEO_ENC_HEAD)
+                                while True:
+                                    chunk = fin.read(_DOWNLOAD_CHUNK)
+                                    if not chunk:
+                                        break
+                                    fout.write(chunk)
+                            _unlink_tmp(body_path)
+                            body_path = dec_tmp
+                            dec_tmp = None
+                        else:
+                            os.close(fd2)
+                            decrypt_isaac_file(body_path, dec_tmp, key)
+                            _unlink_tmp(body_path)
+                            body_path = dec_tmp
+                            dec_tmp = None
+                    else:
+                        fd2, out_name = tempfile.mkstemp(
+                            dir=str(cache_dir),
+                            prefix=f"{cache_key(url)}.", suffix=".dec")
+                        os.close(fd2)
+                        dec_tmp = Path(out_name)
+                        decrypt_isaac_file(body_path, dec_tmp, key)
+                        _unlink_tmp(body_path)
+                        body_path = dec_tmp
+                        dec_tmp = None
+                    with open(body_path, "rb") as _hf:
+                        head_bytes = _hf.read(65536)
+                    ext, mime = detect_mime(head_bytes)
+                else:
+                    if cache_dir and len(body) > MEDIA_INLINE_MAX_BYTES:
+                        # 先判视频前 128KB 边界（视频尾部是明文，整文件 XOR 会破坏后半段）；
+                        # 非视频大文件走分块落盘解密，避免 3 倍内存峰值（审计 D2）。
+                        dec_head = decrypt_isaac(body[:VIDEO_ENC_HEAD], key) if len(body) > VIDEO_ENC_HEAD else None
+                        _, head_mime = detect_mime(dec_head) if dec_head is not None else (None, None)
+                        if head_mime and head_mime.startswith("video"):
+                            body = dec_head + body[VIDEO_ENC_HEAD:]
+                        else:
+                            # 唯一临时名防并发覆盖
+                            raw_dir = Path(cache_dir)
+                            raw_dir.mkdir(parents=True, exist_ok=True)
+                            fd_r, raw_name = tempfile.mkstemp(
+                                dir=str(raw_dir), prefix=f"{cache_key(url)}.raw.",
+                                suffix=".raw")
+                            fd_d, dec_name = tempfile.mkstemp(
+                                dir=str(raw_dir), prefix=f"{cache_key(url)}.dec.",
+                                suffix=".dec")
+                            os.close(fd_d)
+                            dec = Path(dec_name)
+                            try:
+                                with os.fdopen(fd_r, "wb") as rf:
+                                    rf.write(body)
+                                decrypt_isaac_file(Path(raw_name), dec, key)
+                                body = dec.read_bytes()
+                            finally:
+                                _unlink_tmp(Path(raw_name), dec)
+                    else:
+                        body = decrypt_media(body, key)
+                    ext, mime = detect_mime(body)
                 out["encrypted"] = True
-                ext, mime = detect_mime(body)
             except Exception as e:  # noqa: BLE001
+                _unlink_tmp(dec_tmp, body_path)
                 undecodable = f"解密失败：{type(e).__name__}: {e}"
                 continue
 
@@ -570,14 +982,33 @@ def fetch_media(url: str, key: str | int | None = None,
             # 这种情况**不能**被后续域名的 400/404 覆盖，否则报错方向全错。
             why = ("无可用密钥，密文解不开" if not has_key
                    else "解密后仍不是已知图片/视频格式（key 可能不匹配）")
-            undecodable = (f"已下载 {len(body)}B 但{why}"
-                           f"（x-enc={x_enc or '无'}，头部={body[:12]!r}）")
+            undecodable = (f"已下载 {size}B 但{why}"
+                           f"（x-enc={x_enc or '无'}，头部={head_bytes[:12]!r}）")
+            _unlink_tmp(body_path)
             continue
 
+        cache_file = None
         if cache_dir:
             cp = cached_path(cache_dir, url, ext, tag=ctag)
-            # 审计 §4.7：_atomic_write 失败返回 False，此前被静默忽略
-            if not _atomic_write(cp, body):
+            if body_path is not None:
+                # 文件模式：临时文件已在 cache_dir（同盘），直接原子改名
+                try:
+                    cp.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_with_retry(body_path, cp)
+                    body_path = None
+                    cache_file = cp
+                    _sns_cache_enforce(cache_dir)
+                except OSError:
+                    cache_file = None
+            else:
+                # 审计 §4.7：_atomic_write 失败返回 False，此前被静默忽略
+                if not _atomic_write(cp, body):
+                    cache_file = None
+                else:
+                    cache_file = cp
+                    # 审计 D1：写入后把磁盘缓存压回预算内（内部按目录节流）
+                    _sns_cache_enforce(cache_dir)
+            if cache_file is None:
                 try:
                     from . import logger as _ring
                     _ring.detailed(
@@ -586,12 +1017,40 @@ def fetch_media(url: str, key: str | int | None = None,
                         f"file={cp.name if cp else '?'} url={safe_url(url)}")
                 except Exception:  # noqa: BLE001
                     pass
+        if cache_file is not None and size > MEDIA_INLINE_MAX_BYTES:
+            # 审计 D2：大文件不再随响应整包驻留内存——交给 /api/sns/media
+            # 走缓存文件 send_file(conditional=True) 流式发送（支持 Range）
+            _unlink_tmp(body_path)
+            out.update(ok=True, data=None, file=str(cache_file),
+                       size=size, ext=ext, mime=mime)
+            _log_media_ok(url, out, tid=tid, idx=idx)
+            return out
+        if body_path is not None:
+            try:
+                body = body_path.read_bytes()
+            except OSError as e:
+                _unlink_tmp(body_path)
+                if first_http_err is None:
+                    first_http_err = (None, f"{type(e).__name__}: {e}")
+                continue
+            _unlink_tmp(body_path)
+        elif body is None and cache_file is not None:
+            # 文件模式已原子改名为缓存文件：小文件从缓存读回内联响应
+            try:
+                body = cache_file.read_bytes()
+            except OSError as e:
+                if first_http_err is None:
+                    first_http_err = (None, f"{type(e).__name__}: {e}")
+                continue
         out.update(ok=True, data=body, ext=ext, mime=mime)
         _log_media_ok(url, out, tid=tid, idx=idx)
         return out
 
     if undecodable:
         out.update(error=undecodable, reason="undecodable")
+    elif offsite:
+        out.update(error=f"重定向到非微信 CDN 域（{safe_url(offsite.url)}），已拒绝下载",
+                   reason="offsite-redirect")
     elif first_http_err:
         out["status"], out["error"] = first_http_err
         out["reason"] = f"http-{first_http_err[0]}" if first_http_err[0] else "network"
@@ -632,8 +1091,12 @@ def fetch_emoji(emoji: dict, cache_dir=None, timeout: float = 12.0) -> dict:
     out = {"ok": False, "data": None, "ext": None, "mime": None,
            "error": None, "via": None}
 
-    # 1) 明文 url（实测可用，优先）
+    # 1) 明文 url（实测可用，优先）。自身校验 CDN 白名单：emoji 字段来自
+    # 联系人可控的评论 XML，不能把 fetch_emoji 变成任意 URL 代理。
     plain = (emoji or {}).get("url") or ""
+    if plain and not is_wechat_cdn(plain):
+        out["error"] = "plain: 非微信 CDN 地址已拒绝"
+        plain = ""
     if plain:
         key = cache_key(plain)
         hit = read_cached(cache_dir, plain) if cache_dir else None
@@ -646,6 +1109,7 @@ def fetch_emoji(emoji: dict, cache_dir=None, timeout: float = 12.0) -> dict:
             if ext:
                 if cache_dir:
                     _atomic_write(cached_path(cache_dir, plain, ext), body)
+                    _sns_cache_enforce(cache_dir)   # 审计 D1：写入后维持预算
                 return {**out, "ok": True, "data": body, "ext": ext, "mime": mime, "via": "plain"}
         except Exception as e:  # noqa: BLE001
             out["error"] = f"plain: {type(e).__name__}: {e}"
@@ -653,6 +1117,9 @@ def fetch_emoji(emoji: dict, cache_dir=None, timeout: float = 12.0) -> dict:
     # 2) encrypt_url + aes_key（备用；未经验证）
     enc_url = (emoji or {}).get("encrypt_url") or ""
     aes_key = (emoji or {}).get("aes_key") or ""
+    if enc_url and not is_wechat_cdn(enc_url):
+        out["error"] = (out["error"] or "") + " | encrypt: 非微信 CDN 地址已拒绝"
+        enc_url = ""
     if enc_url and aes_key:
         try:
             body, _h = fetch(enc_url, timeout=timeout)
@@ -665,6 +1132,7 @@ def fetch_emoji(emoji: dict, cache_dir=None, timeout: float = 12.0) -> dict:
             if ext:
                 if cache_dir:
                     _atomic_write(cached_path(cache_dir, enc_url, ext), body)
+                    _sns_cache_enforce(cache_dir)   # 审计 D1：写入后维持预算
                 return {**out, "ok": True, "data": body, "ext": ext, "mime": mime, "via": "encrypt"}
         except Exception as e:  # noqa: BLE001
             out["error"] = (out["error"] or "") + f" | encrypt: {type(e).__name__}: {e}"

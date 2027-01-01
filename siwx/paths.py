@@ -9,23 +9,30 @@
 绝不使用 Path.cwd() / os.getcwd() —— 用户的启动目录不可控，
 从 System32 或任何地方启动都不能导致产物写到错误位置。
 """
+import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from siwx import logger as _log
 
 _PATH_CACHE = {}
+_PATH_CACHE_LOCK = threading.Lock()
 
 
 def app_root() -> Path:
-    # 1. 显式环境变量覆盖
+    # 1. 显式环境变量覆盖（相对路径尽早 resolve 成绝对路径，后续调用方
+    #    无需关心 cwd 在何时被改变）
     env_root = os.environ.get("SIWX_ROOT", "")
     if env_root:
-        p = Path(env_root)
+        p = Path(env_root).expanduser()
+        if not p.is_absolute():
+            p = p.resolve()
         if p.is_dir():
-            return p
+            return p.resolve()
         # 用户显式指定的根目录无效却被静默忽略——排"产物去哪了"的第一现场。
         # 路径过脱敏（日志页/导出时展示层处理）
         _log.warn("paths", _log.desensitize_msg(
@@ -97,33 +104,34 @@ def _writable_fallback(subdir: str, primary: Path) -> Path:
     次探测后缓存结果即可。
     """
     key = (subdir, str(primary))
-    cached = _PATH_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        # 热路径优化：若目录已存在且系统判断可写，直接返回；避免每个新进程
-        # 首次请求都创建/删除 .siwx_probe（Windows 上可慢到数百 ms）。
-        if primary.is_dir() and os.access(primary, os.W_OK):
+    with _PATH_CACHE_LOCK:
+        cached = _PATH_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            # 热路径优化：若目录已存在且系统判断可写，直接返回；避免每个新进程
+            # 首次请求都创建/删除 .siwx_probe（Windows 上可慢到数百 ms）。
+            if primary.is_dir() and os.access(primary, os.W_OK):
+                _PATH_CACHE[key] = primary
+                return primary
+            primary.mkdir(parents=True, exist_ok=True)
+            # 新建目录或权限不明确时再真正试写一次。
+            probe = primary / ".siwx_probe"
+            probe.write_bytes(b"")
+            probe.unlink(missing_ok=True)
             _PATH_CACHE[key] = primary
             return primary
-        primary.mkdir(parents=True, exist_ok=True)
-        # 新建目录或权限不明确时再真正试写一次。
-        probe = primary / ".siwx_probe"
-        probe.write_bytes(b"")
-        probe.unlink(missing_ok=True)
-        _PATH_CACHE[key] = primary
-        return primary
-    except OSError:
-        pass
-    fallback = Path(os.environ.get("USERPROFILE", ".")) / "stories-in-wx" / subdir
-    # 主路径不可写、产物位置悄然改变——"找不到导出的文件"的根因。
-    # 注意：不要包 desensitize_msg（warn 控制台路径本就不脱敏，包了反而双重
-    # 脱敏；脱敏规则在日志页/导出的展示层统一处理）。有 _PATH_CACHE，每进程
-    # 只触发一次，不会刷屏。
-    _log.warn("paths", f"{subdir} 主路径不可写，回退: {fallback}")
-    fallback.mkdir(parents=True, exist_ok=True)
-    _PATH_CACHE[key] = fallback
-    return fallback
+        except OSError:
+            pass
+        fallback = data_dir() / subdir
+        # 主路径不可写、产物位置悄然改变——"找不到导出的文件"的根因。
+        # 注意：不要包 desensitize_msg（warn 控制台路径本就不脱敏，包了反而双重
+        # 脱敏；脱敏规则在日志页/导出的展示层统一处理）。有 _PATH_CACHE，每进程
+        # 只触发一次，不会刷屏。
+        _log.warn("paths", f"{subdir} 主路径不可写，回退: {fallback}")
+        fallback.mkdir(parents=True, exist_ok=True)
+        _PATH_CACHE[key] = fallback
+        return fallback
 
 
 def out_root() -> Path:
@@ -134,9 +142,56 @@ def exports_root() -> Path:
     return _writable_fallback("exports", app_root() / "exports")
 
 
+def logs_dir() -> Path:
+    """运行日志目录：主路径 app_root()/logs 可写时沿用，只读安装目录回退到 data_dir()/logs。"""
+    return _writable_fallback("logs", app_root() / "logs")
+
+
 def templates_root() -> Path:
     """用户自定义 HTML 导出模板根目录（<SIWX_ROOT>/templates/）。
 
     跟 exports_root 同思路：跟随 SIWX_ROOT/程序根，用户放这里同名目录
     即覆盖内置模板；内置包在 siwx/templates/，由 html_template 解析。"""
     return _writable_fallback("templates", app_root() / "templates")
+
+
+def atomic_write_json(path: Path, data, *, lock: threading.Lock = None,
+                      indent: int = 2, ensure_ascii: bool = False) -> None:
+    """线程安全 + 唯一临时文件原子写入 JSON（mkstemp + os.replace）。
+
+    消除固定 .tmp 文件名并发写竞态与写半截损坏风险；可选传入互斥锁串行化写操作。
+    """
+    payload = json.dumps(data, ensure_ascii=ensure_ascii, indent=indent)
+
+    def _write():
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())     # 落盘后再替换，防断电留下空/半截文件
+            # Windows 上杀软/索引器可能短暂持有目标文件句柄导致 PermissionError：
+            # 短重试几次，仍失败再上抛（临时文件由外层 except 清理）。
+            for attempt in range(6):
+                try:
+                    os.replace(tmp_name, p)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass  # 临时文件清理失败不掩盖主异常
+            raise
+
+    if lock is not None:
+        with lock:
+            _write()
+    else:
+        _write()

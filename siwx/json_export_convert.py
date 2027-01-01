@@ -5,7 +5,8 @@
 会话 JSON 的消息 dict 与导出管线 `_enrich_row` 产出同构
 （含 rawContent/quote/link/record/mediaFile/md5/bubbleMd5），因此：
 - Markdown：直接接 `export_stream.stream_export_md`（TXT/CSV 同理可接）；
-- HTML：直接接 `html_template.stream_html_head/_msg/_tail` 流式写出，
+- HTML：直接接 `html_template.stream_html_head` / `stream_html_msg` /
+  `stream_html_tail` 流式写出，
   faces/maps 从消息重提取，头像按 avatars/md5(username).jpg 确定性规则
   重建映射，渲染器（templates/default/renderer.js）与原生导出完全同一条。
 
@@ -56,26 +57,56 @@ def _avatar_map(session_dir: Path, usernames) -> dict:
     return out
 
 
+def _media_inside(session_dir: Path, mf) -> "tuple[bool, Path | None]":
+    """mediaFile 是否位于会话目录内（防 ../ 或绝对路径越界）。
+
+    返回 (是否安全, 解析后的路径)；非字符串/含 NUL/越界一律 (False, None)。
+    """
+    if not isinstance(mf, str) or not mf.strip() or "\x00" in mf:
+        return False, None
+    try:
+        base = session_dir.resolve()
+        p = (base / mf).resolve()
+        p.relative_to(base)
+    except (OSError, ValueError):
+        return False, None
+    return True, p
+
+
 def _check_media(session_dir: Path, msgs) -> tuple[int, int]:
-    """校验 mediaFile 存在性；返回 (引用数, 缺失数)。"""
+    """校验 mediaFile 存在性与目录边界；返回 (引用数, 缺失/越界数)。
+
+    越界的 mediaFile 会从消息里移除（后续渲染/MD/HTML 不再引用会话目录
+    之外的文件），并计入缺失。"""
     refs = missing = 0
     for m in msgs:
         mf = m.get("mediaFile")
         if not mf:
             continue
         refs += 1
-        if not (session_dir / mf).is_file():
+        inside, p = _media_inside(session_dir, mf)
+        if not inside:
+            missing += 1
+            m.pop("mediaFile", None)
+            continue
+        if not p.is_file():
             missing += 1
     return refs, missing
 
 
-def _convert_md(session: dict, msgs: list, out: Path) -> None:
+def _convert_md(session: dict, msgs: list, out: Path,
+                exported_at: str | None = None,
+                converted_at: str | None = None,
+                members: list | None = None) -> None:
     from siwx.export_stream import stream_export_md
-    stream_export_md(out, session, iter(msgs))
+    stream_export_md(out, session, iter(msgs),
+                     exported_at=exported_at, converted_at=converted_at,
+                     members=members)
 
 
 def _convert_html(session: dict, msgs: list, avatar_map: dict,
-                  out: Path, template: str | None) -> None:
+                  out: Path, template: str | None,
+                  exported_at: str | None = None) -> None:
     from siwx import wx_faces, wx_maps
     from siwx.html_template import (
         stream_html_head, stream_html_msg, stream_html_tail,
@@ -93,8 +124,9 @@ def _convert_html(session: dict, msgs: list, avatar_map: dict,
     faces_used: set = set()
     map_keys: set = set()
     count = 0
-    with open(out, "w", encoding="utf-8") as f:
-        stream_html_head(f, session, members, avatar_map, template=template)
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        stream_html_head(f, session, members, avatar_map,
+                         template=template, exported_at=exported_at)
         for m in msgs:
             faces_used |= wx_faces.used_from_message(m)
             map_keys |= wx_maps.used_from_message(m)
@@ -125,18 +157,32 @@ def _write_atomic(out: Path, writer) -> None:
 
 
 def _update_manifest(session_dir: Path, added: dict) -> None:
-    """manifest 追加 converted 段；parse/media 段原样保留（无法从 JSON 重算）。"""
+    """manifest 追加 converted 段；parse/media 段原样保留（无法从 JSON 重算）。
+
+    损坏/非对象 manifest 不再抛错中断会话：自动重建为仅含 converted 段，
+    并用原子替换落盘（避免半截 manifest 再次损坏）。"""
     import json
     mf_path = session_dir / "manifest.json"
     try:
         mf = {}
         if mf_path.is_file():
-            mf = json.loads(mf_path.read_text(encoding="utf-8"))
-        conv = mf.setdefault("converted", {})
+            try:
+                loaded = json.loads(mf_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError) as e:
+                print(f"  [warn] manifest 损坏，自动重建: {e}")
+                loaded = {}
+            if isinstance(loaded, dict):
+                mf = loaded
+            else:
+                print("  [warn] manifest 顶层不是对象，自动重建")
+        conv = mf.get("converted")
+        if not isinstance(conv, dict):
+            conv = {}
+            mf["converted"] = conv
         conv.update(added)
         conv["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        mf_path.write_text(json.dumps(mf, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
+        payload = json.dumps(mf, ensure_ascii=False, indent=1)
+        _write_atomic(mf_path, lambda p: p.write_text(payload, encoding="utf-8"))
     except OSError as e:
         print(f"  [warn] manifest 更新失败: {e}")
 
@@ -183,37 +229,75 @@ def convert_dir_report(root: Path, formats, only: str | None = None,
             log(f"[fail] {d.name}: 会话 JSON 读取失败: {e}")
             failed += 1
             continue
-        session, msgs = data.get("session") or {}, data.get("messages") or []
+        # 结构校验：data 必须是 dict、messages 必须是 list 且每项是 dict；
+        # 畸形会话逐会话隔离（计失败）而不是拖垮整批或抛 TypeError。
+        if not isinstance(data, dict):
+            log(f"[fail] {d.name}: 会话 JSON 顶层不是对象")
+            failed += 1
+            continue
+        raw_session = data.get("session")
+        session = raw_session if isinstance(raw_session, dict) else {}
+        msgs = data.get("messages")
+        if not isinstance(msgs, list):
+            log(f"[fail] {d.name}: messages 不是数组")
+            failed += 1
+            continue
+        if not all(isinstance(m, dict) for m in msgs):
+            log(f"[fail] {d.name}: messages 含非对象条目")
+            failed += 1
+            continue
         base = jf.stem  # 同名位置：与会话 JSON 同基名
-        refs, missing = _check_media(d, msgs)
-        missing_total += missing
-        added = {"source_json": jf.name, "message_count": len(msgs),
-                 "media_refs": refs, "media_missing": missing, "formats": []}
         try:
+            refs, missing = _check_media(d, msgs)
+            missing_total += missing
+            exp_info = data.get("exportInfo") if isinstance(data.get("exportInfo"), dict) else {}
+            source_exported_at = exp_info.get("exportedAt") or None
+            if not source_exported_at and (d / "manifest.json").is_file():
+                try:
+                    old_mf = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                    if isinstance(old_mf, dict):
+                        source_exported_at = old_mf.get("created_at") or None
+                except (OSError, ValueError, TypeError):
+                    pass  # 旧 manifest 读取失败时按无源导出时间回退
+            converted_at = datetime.now().isoformat(timespec="seconds")
+            mem_map = {}
+            for m in msgs:
+                un = m.get("senderUsername") or ""
+                if un and un not in mem_map:
+                    mem_map[un] = m.get("senderDisplayName") or un
+            md_members = [{"username": un, "displayName": dn}
+                          for un, dn in sorted(mem_map.items())]
+            added = {"source_json": jf.name, "message_count": len(msgs),
+                     "media_refs": refs, "media_missing": missing, "formats": []}
             if want_md:
                 out = d / f"{base}.md"
                 if overwrite or not out.exists():
-                    _write_atomic(out, lambda p, _s=session, _m=msgs:
-                                  _convert_md(_s, _m, p))
+                    _write_atomic(out, lambda p, _s=session, _m=msgs,
+                                  _ea=source_exported_at, _ca=converted_at,
+                                  _mm=md_members:
+                                  _convert_md(_s, _m, p, exported_at=_ea,
+                                              converted_at=_ca, members=_mm))
                     added["formats"].append("md")
             if want_html:
                 out = d / f"{base}.html"
                 if overwrite or not out.exists():
                     avatars = _avatar_map(d, set(
-                        m.get("senderUsername") or "" for m in msgs) | {
+                        (m.get("senderUsername") or "") for m in msgs) | {
                         session.get("ownerId") or ""})
                     _write_atomic(out, lambda p, _s=session, _m=msgs,
-                                  _a=avatars: _convert_html(_s, _m, _a, p, template))
+                                  _a=avatars, _ea=source_exported_at:
+                                  _convert_html(_s, _m, _a, p, template,
+                                                exported_at=_ea))
                     added["formats"].append("html")
+            if added["formats"]:
+                _update_manifest(d, added)
+                ok += 1
+            else:
+                skipped += 1
         except Exception as e:  # noqa: BLE001 单会话失败不拖垮整批
             log(f"[fail] {d.name}: {type(e).__name__}: {e}")
             failed += 1
             continue
-        if added["formats"]:
-            _update_manifest(d, added)
-            ok += 1
-        else:
-            skipped += 1
         if i % 50 == 0:
             log(f"…已处理 {i} 个会话（成功 {ok} / 跳过 {skipped} / 失败 {failed}）")
 

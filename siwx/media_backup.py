@@ -1,6 +1,6 @@
 """全量媒体备份 —— 按文件系统扫描，不依赖消息解析。
 
-exporter.py 的导出路径以**消息**为中心：先扫消息拿到 (md5, chat, local_id) 等
+exporter/ 的导出路径以**消息**为中心：先扫消息拿到 (md5, chat, local_id) 等
 引用，再反查磁盘文件。这条路径简洁，但任何消息解析的边界情况（跨分片
 local_id 撞号、消息体解析失败、引用信息缺失……）都可能导致个别文件漏导。
 
@@ -98,7 +98,7 @@ def _atomic_copyfile(src: Path, dst: Path) -> None:
 
 
 def backup_images(wxid_full: str, out_dir: Path, log=print,
-                  should_cancel=None) -> dict:
+                  should_cancel=None, _root: Path | None = None) -> dict:
     """解密 msg/attach 下全部 .dat → out_dir，保留原有目录结构（便于溯源）。
 
     两段式：第一遍只做解密分类，wxgf 格式先原样写出（不在逐文件循环里
@@ -109,14 +109,18 @@ def backup_images(wxid_full: str, out_dir: Path, log=print,
     should_cancel：协作式取消探针，逐文件检查；触发时返回已完成部分，
     统计带 cancelled=True（已写出的文件保留，不算失败）。
 
+    增量：目标文件已存在且大小与本次解密结果一致时跳过（不重复落盘）。
+    逐文件隔离：单文件 mkdir/原子写 OSError 只计 failed，不中断整批。
+
     返回统计：total / ok_viewable（可直接预览的格式，含转码成功的 wxgf）/
     ok_wxgf_preserved（转码失败或当前平台不支持，原始 wxgf 字节原样保留，
-    不算失败）/ failed（真正的失败：密钥未命中或数据损坏）/ bytes_written /
-    failures（失败原因样本，最多保留 50 条）。
+    不算失败）/ skipped / failed（真正的失败：密钥未命中或数据损坏）/
+    bytes_written / failures（失败原因样本，最多保留 50 条）。
     """
-    stats = {"total": 0, "ok_viewable": 0, "ok_wxgf_preserved": 0, "failed": 0,
+    stats = {"total": 0, "ok_viewable": 0, "ok_wxgf_preserved": 0,
+             "skipped": 0, "failed": 0,
              "bytes_written": 0, "failures": []}
-    root = _account_root(wxid_full)
+    root = _root if _root is not None else _account_root(wxid_full)
     if root is None:
         return stats
     attach_root = root / "msg" / "attach"
@@ -126,53 +130,74 @@ def backup_images(wxid_full: str, out_dir: Path, log=print,
     files = list(attach_root.rglob("*.dat"))
     stats["total"] = len(files)
     wxgf_pending = []  # [(待转码文件路径, 最终 heic 路径)]
-    for i, f in enumerate(files):
-        if should_cancel is not None and should_cancel():
-            stats["cancelled"] = True
-            if log:
-                log(f"[media_backup] 图片备份已取消（处理到 {i}/{len(files)}，"
-                    f"已写出的文件保留）")
-            break
-        try:
-            data = f.read_bytes()
-            body, ctype = media._decrypt_any(data, wxid_full)
-        except Exception as e:
-            stats["failed"] += 1
-            if len(stats["failures"]) < 50:
-                stats["failures"].append(f"{f.name}: {type(e).__name__}: {e}")
-            continue
-        if not body:
-            stats["failed"] += 1
-            if len(stats["failures"]) < 50:
-                stats["failures"].append(f"{f.name}: 密钥未命中或解密失败")
-            continue
-        rel = f.relative_to(attach_root)
-        if ctype == "image/wxgf":
-            dst = out_dir / rel.with_suffix(".wxgf")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_bytes(dst, body)
-            wxgf_pending.append((dst, dst.with_suffix(".heic")))
-        else:
-            ext = (ctype.split("/")[-1] if ctype else "bin") or "bin"
-            dst = out_dir / rel.with_suffix(f".{ext}")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_bytes(dst, body)
-            stats["ok_viewable"] += 1
-        stats["bytes_written"] += len(body)
-        if log and (i + 1) % 2000 == 0:
-            log(f"[media_backup] 图片 {i + 1}/{len(files)}")
+    try:
+        for i, f in enumerate(files):
+            if should_cancel is not None and should_cancel():
+                stats["cancelled"] = True
+                if log:
+                    log(f"[media_backup] 图片备份已取消（处理到 {i}/{len(files)}，"
+                        f"已写出的文件保留）")
+                break
+            try:
+                data = f.read_bytes()
+                body, ctype = media._decrypt_any(data, wxid_full)
+            except Exception as e:
+                stats["failed"] += 1
+                if len(stats["failures"]) < 50:
+                    stats["failures"].append(f"{f.name}: {type(e).__name__}: {e}")
+                continue
+            if not body:
+                stats["failed"] += 1
+                if len(stats["failures"]) < 50:
+                    stats["failures"].append(f"{f.name}: 密钥未命中或解密失败")
+                continue
+            try:
+                rel = f.relative_to(attach_root)
+                if ctype == "image/wxgf":
+                    dst = out_dir / rel.with_suffix(".wxgf")
+                    heic = dst.with_suffix(".heic")
+                    # 增量跳过：已转码的 heic 或同大小 wxgf 原文视为已备份
+                    if heic.is_file() and not dst.exists():
+                        stats["skipped"] += 1
+                        continue
+                    if dst.is_file() and dst.stat().st_size == len(body):
+                        stats["skipped"] += 1
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_bytes(dst, body)
+                    wxgf_pending.append((dst, heic))
+                else:
+                    ext = (ctype.split("/")[-1] if ctype else "bin") or "bin"
+                    dst = out_dir / rel.with_suffix(f".{ext}")
+                    if dst.is_file() and dst.stat().st_size == len(body):
+                        stats["skipped"] += 1
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_bytes(dst, body)
+                    stats["ok_viewable"] += 1
+                stats["bytes_written"] += len(body)
+            except OSError as e:
+                # 单文件 mkdir/写盘失败不中断整批
+                stats["failed"] += 1
+                if len(stats["failures"]) < 50:
+                    stats["failures"].append(f"{f.name}: {type(e).__name__}: {e}")
+                continue
+            if log and (i + 1) % 2000 == 0:
+                log(f"[media_backup] 图片 {i + 1}/{len(files)}")
 
-    if wxgf_pending:
-        if stats.get("cancelled"):
-            # P2-10：已取消就不再启动转码批处理（其 LLDB/DLL 开销可能几十秒），
-            # 原始 .wxgf 字节已写盘，按"留档"计数。
-            stats["ok_wxgf_preserved"] += len(wxgf_pending)
-            if log:
-                log(f"[media_backup] 已取消，跳过 wxgf 批量转码"
-                    f"（{len(wxgf_pending)} 张原始字节已保留）")
-        else:
-            _convert_pending_wxgf(wxgf_pending, stats, log,
-                                  should_cancel=should_cancel)
+        if wxgf_pending:
+            if stats.get("cancelled"):
+                # P2-10：已取消就不再启动转码批处理（其 LLDB/DLL 开销可能几十秒），
+                # 原始 .wxgf 字节已写盘，按"留档"计数。
+                stats["ok_wxgf_preserved"] += len(wxgf_pending)
+                if log:
+                    log(f"[media_backup] 已取消，跳过 wxgf 批量转码"
+                        f"（{len(wxgf_pending)} 张原始字节已保留）")
+            else:
+                _convert_pending_wxgf(wxgf_pending, stats, log,
+                                      should_cancel=should_cancel)
+    finally:
+        media.invalidate_backup_index(out_dir)
     return stats
 
 
@@ -228,8 +253,8 @@ def _convert_pending_wxgf(pending: list, stats: dict, log,
             except Exception:
                 pass
         return
-    # Windows：convert_wxgf() 内部缓存了 VoipEngine.dll 句柄，逐张调用开销
-    # 不像 macOS 的 LLDB attach 那么大，不需要额外批处理。
+    # Windows：convert_wxgf() 每次起一次性子进程调用 VoipEngine.dll 隔离崩溃，
+    # 不像 macOS 的 LLDB attach 开销那么大，不需要额外批处理。
     converted = 0
     for idx, (wxgf_path, heic_path) in enumerate(pending):
         if should_cancel is not None and should_cancel():
@@ -261,7 +286,7 @@ def _convert_pending_wxgf(pending: list, stats: dict, log,
 
 
 def backup_videos(wxid_full: str, out_dir: Path, log=print,
-                  should_cancel=None) -> dict:
+                  should_cancel=None, _root: Path | None = None) -> dict:
     """复制 msg/video 下全部 .mp4（未加密）→ out_dir，保留原有目录结构。
 
     Bug 修复：shutil.copy2() 连元数据一起复制，而微信自己落盘的源视频文件
@@ -275,7 +300,7 @@ def backup_videos(wxid_full: str, out_dir: Path, log=print,
     """
     stats = {"total": 0, "ok": 0, "skipped": 0, "failed": 0, "bytes_written": 0,
              "failures": []}
-    root = _account_root(wxid_full)
+    root = _root if _root is not None else _account_root(wxid_full)
     if root is None:
         return stats
     video_root = root / "msg" / "video"
@@ -311,7 +336,7 @@ def backup_videos(wxid_full: str, out_dir: Path, log=print,
 
 
 def backup_files(wxid_full: str, out_dir: Path, log=print,
-                 should_cancel=None) -> dict:
+                 should_cancel=None, _root: Path | None = None) -> dict:
     """复制 msg/file 下全部文件消息附件（未加密，原文件名/扩展名原样
     保留——实测 PDF/APK/PNG 等头部签名完好）→ out_dir，保留原有目录结构。
 
@@ -323,7 +348,7 @@ def backup_files(wxid_full: str, out_dir: Path, log=print,
     """
     stats = {"total": 0, "ok": 0, "skipped": 0, "failed": 0, "bytes_written": 0,
              "failures": []}
-    root = _account_root(wxid_full)
+    root = _root if _root is not None else _account_root(wxid_full)
     if root is None:
         return stats
     file_root = root / "msg" / "file"
@@ -392,17 +417,18 @@ def backup_all(wxid_full: str, out_dir: Path, log=print,
         missing = "、".join(f"msg/{k}" for k, v in media_dirs.items() if not v)
         log(f"[media_backup] ▲ 部分媒体目录缺失: {missing}（对应类别备份为空）")
 
+    # account_root 只解析一次并透传给子函数，避免三段备份各自重复扫描
     img_stats = backup_images(wxid_full, out_dir / "images", log=log,
-                              should_cancel=should_cancel)
+                              should_cancel=should_cancel, _root=root)
     if not img_stats.get("cancelled"):
         vid_stats = backup_videos(wxid_full, out_dir / "videos", log=log,
-                                  should_cancel=should_cancel)
+                                  should_cancel=should_cancel, _root=root)
     else:
         vid_stats = {"total": 0, "ok": 0, "skipped": 0, "failed": 0,
                      "bytes_written": 0, "failures": [], "cancelled": True}
     if not vid_stats.get("cancelled"):
         file_stats = backup_files(wxid_full, out_dir / "files", log=log,
-                                  should_cancel=should_cancel)
+                                  should_cancel=should_cancel, _root=root)
     else:
         file_stats = {"total": 0, "ok": 0, "skipped": 0, "failed": 0,
                       "bytes_written": 0, "failures": [], "cancelled": True}

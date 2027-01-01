@@ -14,7 +14,7 @@ from pathlib import Path
 from siwx import logger as _slog
 from siwx import keystore
 from siwx.discover import find_wechat_data_dirs, wxid_of
-from siwx.pool import (decrypt_parallel, load_manifest, manifest_has_keys,
+from siwx.pool import (decrypt_parallel, load_manifest_with_flag,
                        save_manifest)
 from siwx.sqlcipher import (collect_db_files, decrypt_database, mask_key,
                             parse_key, verify_enc_key)
@@ -33,6 +33,19 @@ _MANIFEST_FLUSH_EVERY = 10
 
 def _round_mb(n: float) -> float:
     return round(n / 1048576.0, 1)
+
+
+def _wal_signature(db_path) -> tuple:
+    """同目录 `<db>-wal` 的文件签名 (size, mtime_ns)；不存在返回 (None, None)。
+
+    WAL 里是尚未 checkpoint 的新消息：只比对主库 (size, mtime_ns) 会在
+    WAL 增长时错误命中旧产物，导致新增消息永久缺失。"""
+    wal = Path(str(db_path) + "-wal")
+    try:
+        st = wal.stat()
+        return int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return None, None
 
 
 def _discover(log_fn):
@@ -93,12 +106,16 @@ def global_harvest(dirs, entries_by_dir, log=print, only_missing=None):
 
     config_cipher 依赖 winproc (ctypes.windll)，仅 Windows 可用；非 Windows 直接
     返回空，由 extract_keys_for_dir 中的平台策略（macOS 为 LLDB）负责提取。
+
+    config_cipher 之后仍有 salt 未覆盖时补跑 memscan：extract_all / auto_all /
+    jobs._job_keys 走本函数且逐账号 use_memory=False（不再进 run_strategies），
+    若不在全局收割阶段补跑，memscan 兜底在主流程里永远不会执行。
     """
     if platform.system() != "Windows":
         return {}, {}
     from siwx.strategies import config_cipher
 
-    # 双写注入点（审计 §2.1 模式 A）：任务轨保留，结构化轨受 Debug 开关控制
+    # 双写注入点：任务轨保留，结构化轨文件轨无条件记录（Debug 开关仅控环形缓冲/UI）
     log = _slog.ensure_dual(log, "harvest")
     page1_by_salt = {}
     for entries in entries_by_dir.values():
@@ -120,6 +137,23 @@ def global_harvest(dirs, entries_by_dir, log=print, only_missing=None):
         "dbg": _slog.dbg_log("strategy:cipher"),
     }
     config_cipher.extract(ctx)
+    if len(key_map) < len(page1_by_salt):
+        from siwx.strategies import memscan
+        remaining = len(page1_by_salt) - len(key_map)
+        _slog.detailed("harvest",
+                       f"config_cipher 后仍有 {remaining} 个 salt 未覆盖，补跑 memscan")
+        mem_ctx = {
+            "db_dir": "", "entries": [], "page1_by_salt": page1_by_salt,
+            "key_map": key_map, "attrib": attrib,
+            "log": _slog.dual_log(getattr(log, "task", log),
+                                  "strategy:memscan"),
+            "dbg": _slog.dbg_log("strategy:memscan"),
+        }
+        try:
+            memscan.extract(mem_ctx)
+        except Exception as e:  # 兜底策略失败不影响已收割到的密钥
+            _slog.warn("harvest",
+                       f"memscan 策略异常: {type(e).__name__}: {e}")
     if key_map:
         log(f"[harvest] 收割完成: {len(key_map)} 个新密钥验证通过 "
             f"(耗时 {time.time() - t0:.1f}s)")
@@ -128,6 +162,23 @@ def global_harvest(dirs, entries_by_dir, log=print, only_missing=None):
                        f"收割 0 命中，目标 {len(page1_by_salt)} 个 salt，"
                        f"耗时 {time.time() - t0:.1f}s")
     return key_map, attrib
+
+
+def _partial_key_warnings(salts: list, verified: int, total: int) -> list:
+    """密钥部分命中（审计 B2：0 < verified < total）时生成结构化警告。
+
+    每项含未验证 salt 的掩码（复用 mask_key 口径，绝不输出原始 salt）、
+    涉及的库文件与建议动作。全灭（verified == 0）走函数末尾既有的成因
+    提示块，不在这里重复。"""
+    if not (0 < verified < total):
+        return []
+    return [{
+        "type": "partial_keys",
+        "verified": verified, "total": total,
+        "salt_masked": mask_key(s.get("salt") or ""),
+        "dbs": list(s.get("dbs") or []),
+        "hint": "该库未解密，对应会话会缺失；在微信中打开对应账号的聊天后重新提取",
+    } for s in salts if not s.get("verified")]
 
 
 def extract_keys_for_dir(db_dir: str, log=print, preset=None,
@@ -206,17 +257,32 @@ def extract_keys_for_dir(db_dir: str, log=print, preset=None,
         log(f"[extract] 交叉验证命中 {cross_ok} 个")
 
     if key_map:
-        store = keystore.load()
-        for salt, key in key_map.items():
-            keystore.insert(store, salt, key, attrib.get(salt, "extract"))
-        # 审计 §3.1:174-179：磁盘满/权限等 OSError 不应炸穿整个提取
+        def _merge_keys(store):
+            for salt, key in key_map.items():
+                keystore.insert(store, salt, key, attrib.get(salt, "extract"))
+            return store
+
+        # 读取失败时禁止覆盖式 save() 清空历史密钥：update 在 _SAVE_LOCK 内
+        # 完成 load→mutate→save，load 失败抛 KeystoreReadError 且不写盘。
+        # 审计 §3.1:174-179：磁盘满/权限等 OSError 不应炸穿整个提取。
         try:
-            keystore.save(store)
-            # 非 Windows 走明文 JSON 兜底（0600），别在这里报成 DPAPI 加密
+            keystore.update(_merge_keys)
+            p = keystore.store_path()
+            encrypted = False
+            try:
+                with open(p, "rb") as f:
+                    encrypted = f.read(8) == b"SIWXKEY2"
+            except OSError:
+                encrypted = False
             if platform.system() == "Windows":
                 log("[keystore] 密钥已保存到 DPAPI 加密密钥库")
+            elif encrypted:
+                log(f"[keystore] 密钥已保存到 {p}（macOS Keychain + AES-GCM 加密）")
             else:
-                log(f"[keystore] 密钥已保存到 {keystore.store_path()}（明文 JSON，权限 0600）")
+                log(f"[keystore] 密钥已保存到 {p}（明文 JSON，权限 0600）")
+        except keystore.KeystoreReadError as exc:
+            _slog.error("keystore",
+                        f"密钥库读取失败，跳过保存以避免清空历史密钥: {exc}")
         except OSError as exc:
             _slog.error("keystore", f"密钥库保存失败: {exc}")
 
@@ -258,6 +324,20 @@ def extract_keys_for_dir(db_dir: str, log=print, preset=None,
         if not find_wechat_pids():
             log("[extract] ▲ 未检测到微信进程！请先启动微信")
 
+    # 审计 B2：部分命中也要说话——未验证 salt 对应的库解不开，聊天页表现为
+    # "静默缺会话"。结构化警告随 report 带给调用方（server 任务报告 / CLI），
+    # 日志与上面的全灭提示块同风格；salt 一律走掩码口径，绝不输出原文。
+    partial = _partial_key_warnings(salts, report["verified"], report["total_salts"])
+    if partial:
+        report["warnings"] = partial
+        log(f"[extract] ▲ 部分命中: {report['verified']}/{report['total_salts']} salt 已验证，"
+            f"其余库未解密（对应会话会缺失）:")
+        for w in partial:
+            dbs = w["dbs"]
+            log(f"  · salt={w['salt_masked']} 涉及 {len(dbs)} 个库: "
+                f"{', '.join(dbs[:3])}{'…' if len(dbs) > 3 else ''}")
+        log("  建议: 在微信中打开对应账号的聊天（触发密钥进入内存）后重新提取")
+
     return report
 
 
@@ -286,13 +366,19 @@ def decrypt_dir(db_dir: str, out_dir: str, log=print, entries=None,
     log(f"── 解密 {wxid}: {len(entries)} 个数据库 → {out_root} ──")
     log(f"[decrypt] 密钥库: {len(store)} 条, 唯一密钥: {len(uniq)} 个")
 
-    manifest = load_manifest(out_root) if use_cache else {}
+    loaded_manifest, had_keys = load_manifest_with_flag(out_root)
+    manifest = loaded_manifest if use_cache else {}
     # S6 迁移：旧版缓存清单把每个库的 SQLCipher 明文密钥落盘了——加载时已
-    # 就地剥离，这里立即重写，把磁盘上的存量明文也清掉。
-    if manifest and manifest_has_keys(manifest):
+    # 就地剥离，这里立即重写，把磁盘上的存量明文也清掉。只要原始文件含 key，
+    # 无论本次是否全部缓存命中（tasks 为空）都必须重写。
+    if had_keys:
         log("[decrypt] ▲ 检测到旧版缓存清单含明文密钥，已剥离并重写"
             "（密钥改为每次会话从加密密钥库重取，见审计 S6）")
-        save_manifest(out_root, manifest)
+        try:
+            save_manifest(out_root, loaded_manifest)
+        except OSError as exc:
+            _slog.error("decrypt",
+                        f"缓存清单明文密钥清理重写失败: {exc}")
     # 本次来源标签 + 历史来源标签（用于覆盖保护）
     try:
         src_tag = str(Path(db_dir).resolve()).casefold()
@@ -347,22 +433,39 @@ def decrypt_dir(db_dir: str, out_dir: str, log=print, entries=None,
             st = e.path.stat()
             mtime = int(st.st_mtime)          # 秒级：兼容旧 manifest 条目
             mtime_ns = int(st.st_mtime_ns)    # 纳秒：缓存判定首选
-            size_now = st.st_size
+            size_now = st.st_size             # 最新大小（不以收集时的 e.size 为准）
         except OSError as oe:
             mtime, mtime_ns, size_now = 0, None, e.size
             _slog.warn("decrypt", f"stat 失败 {e.rel}: {oe}（该库缓存将永不命中）")
+        wal_size_now, wal_mtime_ns_now = _wal_signature(e.path)
         m = manifest.get(e.rel)
         dst = out_root / e.rel
+        # 来源保护：同名账号的多个副本目录会共用 output/<wxid>/，若当前来源与
+        # 产出该目录的来源不同，直接覆盖会把另一副本（可能数据更全）的产物
+        # 冲掉。这里跳过并告警，由用户决定是否清理目录后重跑。
+        # 兼容：旧 manifest 无 @source（升级用户）视为放行，保持原有行为。
+        # 必须在缓存命中判断之前：其他副本产出的产物即便 mtime 对得上也不能
+        # 计为本次命中，否则来源冲突被缓存命中静默掩盖。
+        if source_guard and dst.is_file() and src_tag and src_tag != source_guard:
+            conflicts.append(e.rel)
+            files.append({"rel": e.rel, "size_mb": _round_mb(e.size), "pages": 0,
+                          "status": "conflict", "key_masked": ""})
+            log(f"  [decrypt] ▲ 跳过 {e.rel}：已有产物来自其他副本目录")
+            continue
         # S6：缓存命中不再比对 manifest 里的 key（密钥已不落盘）。
-        # 能走到这里说明密钥已从 keystore 解析成功；(mtime_ns,size) 未变且
-        # 产物存在即为有效缓存。旧条目没有 mtime_ns 时回退秒级 mtime。
-        if use_cache and m and m.get("size") == e.size and dst.is_file():
+        # 能走到这里说明密钥已从 keystore 解析成功；(size_now,mtime_ns) 未变、
+        # 同目录 -wal 签名未变且产物存在即为有效缓存。旧条目没有 mtime_ns 时
+        # 回退秒级 mtime；旧条目没有 wal 字段视为当时无 WAL。
+        if use_cache and m and m.get("size") == size_now and dst.is_file():
             if m.get("mtime_ns") is not None and mtime_ns is not None:
                 fresh = int(m["mtime_ns"]) == mtime_ns
             elif mtime_ns is not None:
                 fresh = m.get("mtime") == mtime
             else:
                 fresh = False   # 当前 stat 失败，不敢判缓存
+            if fresh and (m.get("wal_size") != wal_size_now
+                          or m.get("wal_mtime_ns") != wal_mtime_ns_now):
+                fresh = False   # 源库 WAL 变化：缓存里缺未 checkpoint 的新数据
             if fresh:
                 cached += 1
                 files.append({"rel": e.rel, "size_mb": _round_mb(e.size),
@@ -370,18 +473,9 @@ def decrypt_dir(db_dir: str, out_dir: str, log=print, entries=None,
                               "key_masked": mask_key(key_hex)})
                 log(f"  [decrypt] 缓存命中 {e.rel} ({_round_mb(e.size)}MB, 未变)")
                 continue
-        # 来源保护：同名账号的多个副本目录会共用 output/<wxid>/，若当前来源与
-        # 产出该目录的来源不同，直接覆盖会把另一副本（可能数据更全）的产物
-        # 冲掉。这里跳过并告警，由用户决定是否清理目录后重跑。
-        # 兼容：旧 manifest 无 @source（升级用户）视为放行，保持原有行为。
-        if source_guard and dst.is_file() and src_tag and src_tag != source_guard:
-            conflicts.append(e.rel)
-            files.append({"rel": e.rel, "size_mb": _round_mb(e.size), "pages": 0,
-                          "status": "conflict", "key_masked": ""})
-            log(f"  [decrypt] ▲ 跳过 {e.rel}：已有产物来自其他副本目录")
-            continue
         tasks.append((e.rel, str(e.path), str(dst), key_hex))
-        pre_stat[e.rel] = (mtime, mtime_ns, size_now)
+        pre_stat[e.rel] = (mtime, mtime_ns, size_now,
+                           wal_size_now, wal_mtime_ns_now)
 
     log(f"[decrypt] 待解密: {len(tasks)} 个, 缓存命中: {cached}, 缺密钥: {skipped}")
 
@@ -420,27 +514,38 @@ def decrypt_dir(db_dir: str, out_dir: str, log=print, entries=None,
             # P2-7：manifest 必须记录**解密前**的 (mtime_ns,size)。解密窗口内
             # 源库若被写入且大小不变，写解密后 stat 会让下次错误命中旧产物、
             # 新增消息永久缺失；此时宁可删条目、下次强制重解。
-            prev = pre_stat.get(rel) or (0, None, e.size)
+            prev = pre_stat.get(rel) or (0, None, e.size, None, None)
+            mtime_p, mtime_ns_p, size_p, wal_size_p, wal_mtime_ns_p = prev
             changed = None
             try:
                 st2 = e.path.stat()
             except OSError as oe:
                 changed = f"解密后 stat 失败: {oe}"
             else:
-                if prev[1] is None:
+                if mtime_ns_p is None:
                     changed = "解密前 stat 失败，无法确认源库稳定"
-                elif st2.st_size != prev[2] or int(st2.st_mtime_ns) != prev[1]:
-                    changed = (f"源库在解密期间变化(size {prev[2]}->{st2.st_size}, "
-                               f"mtime_ns {prev[1]}->{st2.st_mtime_ns})")
+                elif st2.st_size != size_p or int(st2.st_mtime_ns) != mtime_ns_p:
+                    changed = (f"源库在解密期间变化(size {size_p}->{st2.st_size}, "
+                               f"mtime_ns {mtime_ns_p}->{st2.st_mtime_ns})")
+            if not changed:
+                wal_size2, wal_mtime_ns2 = _wal_signature(e.path)
+                if (wal_size2 != wal_size_p
+                        or wal_mtime_ns2 != wal_mtime_ns_p):
+                    changed = (f"源库 WAL 在解密期间变化(size {wal_size_p}->{wal_size2}, "
+                               f"mtime_ns {wal_mtime_ns_p}->{wal_mtime_ns2})")
             if changed:
                 manifest.pop(rel, None)
                 _slog.warn("decrypt",
                            f"{rel} 不写入缓存清单：{changed}；下次强制重解")
             else:
-                manifest[rel] = {"size": prev[2],
-                                 "mtime": prev[0],
-                                 "mtime_ns": prev[1],
-                                 "pages": pages}
+                entry = {"size": size_p,
+                         "mtime": mtime_p,
+                         "mtime_ns": mtime_ns_p,
+                         "pages": pages}
+                if wal_size_p is not None:
+                    entry["wal_size"] = wal_size_p
+                    entry["wal_mtime_ns"] = wal_mtime_ns_p
+                manifest[rel] = entry
                 dirty += 1
         elif status == "cancelled":
             # 取消不等于失败：未执行的库已有产物不入 manifest（下次会重解）
@@ -600,7 +705,11 @@ def auto_all(out_dir: str, log=print, use_cache=True, workers=None):
         rep = extract_keys_for_dir(db, log, preset=preset,
                                    entries=entries_by_dir.get(db),
                                    use_memory=_use_memory_per_account())
-        log(f"账号 {wxid}: 密钥 {rep['verified']}/{rep['total_salts']}")
+        # 审计 B2：部分命中在账号行上点破（细节警告块已随 extract_keys_for_dir 打出）
+        partial_note = ("（部分命中——其余库未解密，会话会缺失；在微信中打开"
+                        "对应聊天后重新提取）"
+                        if 0 < rep["verified"] < rep["total_salts"] else "")
+        log(f"账号 {wxid}: 密钥 {rep['verified']}/{rep['total_salts']}{partial_note}")
         dec = None
         if rep["verified"] > 0:
             dec = decrypt_dir(db, str(Path(out_dir) / wxid), log,

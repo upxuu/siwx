@@ -2,7 +2,7 @@
 
 修复前 _IMG_CACHE 只有 200 条的条数上限、无字节预算：聊天页每张图带
 hq=1（高清原图中位几百 KB、可达数 MB），200 张 × 数 MB 可把进程内存
-推到数百 MB 到 GB 级常驻。修复后仿照 api_chat._decoded_cache_put 的
+推到数百 MB 到 GB 级常驻。修复后仿照 chat_store._decoded_cache_put 的
 「字节预算 + LRU」先例（128MB），条数上限降级为第二道闸。
 
 全部使用合成字节串（带合法 JPEG 头尾的假图）与占位符账号（wxid_test），

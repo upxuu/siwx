@@ -3,7 +3,7 @@
 本模块解决一个具体问题：**如何把朋友圈动态（sns.db 的 XML）与本地缓存的
 图片文件对应起来**。
 
-结论先行（实测依据见 docs/sns-research-2026-09-29.md）：
+结论先行（实测依据见 docs/archive/sns-research-2026-09-29.md）：
 
 1. 微信**不落盘**「URL → 本地缓存文件名」的映射。该映射只存在于客户端内存中。
    - 已穷举：sns.db 全字段、全部 32 个解密库 596 张表、hardlink、HttpResource
@@ -16,18 +16,23 @@
    - ``none``   : 无法关联（只给 CDN URL）
 3. **绝不猜测**：低置信度一律不返回图片路径，避免静默错配。
 
-设计原则与 ``media.py`` 保持一致：按需解密、只读、不落盘明文。
+设计原则与 ``media/`` 保持一致：解析阶段按需只读；CDN 媒体下载缓存由
+``sns_cdn.py`` 管理（落盘至 ``sns_media/``，受总字节预算约束）。
 """
 from __future__ import annotations
 
 import hashlib
+import math
 import os
+import re
+import sqlite3
 import struct
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
 from siwx import logger as _sns_logger
+from siwx.db_utils import open_readonly_db
 
 # ── 常量 ────────────────────────────────────────────────────────────
 
@@ -125,8 +130,10 @@ def parse_ts_arg(v):
 
 def _int(v, default=0) -> int:
     try:
+        if isinstance(v, float) and not math.isfinite(v):
+            return default
         return int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -215,10 +222,19 @@ def _parse_media_el(el, url_tag: str = "url") -> dict:
 
 
 def _num(v, default=0) -> int:
-    """解析可能是 ``"1080"`` 或 ``"1080.0"`` 的数值字段（finderFeed 实测两种都有）。"""
+    """解析可能是 ``"1080"`` 或 ``"1080.0"`` 的数值字段（finderFeed 实测两种都有）。
+
+    nan/inf/超大浮点（OverflowError）一律回退默认值，不让坏 XML 字段把
+    解析整体炸掉。"""
     try:
-        return int(float(v))
-    except (TypeError, ValueError):
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(f):
+        return default
+    try:
+        return int(f)
+    except (ValueError, OverflowError):
         return default
 
 
@@ -462,12 +478,17 @@ def parse_timeline(content: str | bytes) -> dict | None:
     """解析 ``SnsTimeLine.content`` 的 XML → 结构化 dict。
 
     容错：实测 5684 条中有 17 条无法解析（疑为特殊字符/版本差异），
-    调用方应处理 None。
+    调用方应处理 None。除 XML 语法错误外，数值溢出（inf/nan）与编码/
+    类型异常也统一降级为 None，不让单条坏动态中断整个时间线扫描。
     """
     try:
         root = ET.fromstring(content)
-    except ET.ParseError:
+        return _parse_timeline_root(root)
+    except (ET.ParseError, TypeError, ValueError, OverflowError, UnicodeError):
         return None
+
+
+def _parse_timeline_root(root) -> dict | None:
     to = root.find("TimelineObject")
     if to is None:
         return None
@@ -612,17 +633,9 @@ def _image_ext(data: bytes):
 
 
 def _strip_wechat_tail(body: bytes) -> bytes:
-    """去掉微信在图片末尾附加的 24 字节（``75f0d33c`` + ``00000000`` + 自校验 md5）。
-
-    实测 256/256 样本成立；无该尾部时按原样返回。
-    """
-    i = body.rfind(b"\xff\xd9")
-    if i < 0:
-        return body
-    tail = body[i + 2:]
-    if len(tail) == 24 and tail[:4] == b"\x75\xf0\xd3\x3c":
-        return body[:i + 2]
-    return body
+    """兼容别名：实现统一复用 ``sns_cdn.strip_wechat_tail``（避免两份逻辑漂移）。"""
+    from siwx import sns_cdn
+    return sns_cdn.strip_wechat_tail(body)
 
 
 class CacheImage:
@@ -673,26 +686,50 @@ def iter_cache_images(acc_root: Path, decrypt_fn=None, limit: int | None = None)
     cache_dir = acc_root / "cache"
     if not cache_dir.is_dir():
         return out, stat
-    for month in sorted(cache_dir.iterdir()):
+    try:
+        months = sorted(cache_dir.iterdir())
+    except OSError:
+        return out, stat
+    for month in months:
         img_dir = month / "Sns" / "Img"
         if not img_dir.is_dir():
             continue
-        for bucket in sorted(img_dir.iterdir()):
+        try:
+            buckets = sorted(img_dir.iterdir())
+        except OSError:
+            continue
+        for bucket in buckets:
             if not bucket.is_dir():
                 continue
-            for f in sorted(bucket.iterdir()):
-                if not f.is_file():
+            try:
+                entries = sorted(bucket.iterdir())
+            except OSError:
+                continue
+            for f in entries:
+                try:
+                    if not f.is_file():
+                        continue
+                except OSError:
                     continue
                 stat["total"] += 1
                 if limit and stat["total"] > limit:
                     return out, stat
+                # 逐文件异常隔离：单个坏文件（读失败/解密抛错/stat 失败/尺寸
+                # 解析异常）只计 fail，不中断整个缓存池扫描。
                 try:
                     raw = f.read_bytes()
                 except OSError:
                     stat["fail"] += 1
                     _sns_logger.detailed("sns", f"缓存图读取失败 file={f.name} stage=read")
                     continue
-                body = decrypt_fn(raw)
+                try:
+                    body = decrypt_fn(raw)
+                except Exception as e:  # noqa: BLE001 单文件解密异常隔离
+                    stat["fail"] += 1
+                    _sns_logger.detailed(
+                        "sns", f"缓存图解密失败 file={f.name} stage=decrypt "
+                               f"err={type(e).__name__}")
+                    continue
                 if not body:
                     stat["fail"] += 1
                     _sns_logger.detailed("sns", f"缓存图解密失败 file={f.name} stage=decrypt")
@@ -703,7 +740,12 @@ def iter_cache_images(acc_root: Path, decrypt_fn=None, limit: int | None = None)
                     stat["no_size"] += 1
                     _sns_logger.detailed("sns", f"缓存图无尺寸 file={f.name} stage=size")
                     continue
-                st = f.stat()
+                try:
+                    st = f.stat()
+                except OSError:
+                    stat["fail"] += 1
+                    _sns_logger.detailed("sns", f"缓存图读取失败 file={f.name} stage=stat")
+                    continue
                 out.append(CacheImage(f, f.name, wh[0], wh[1], st.st_mtime, len(raw), ext))
                 stat["ok"] += 1
     return out, stat
@@ -790,6 +832,9 @@ def match_feed_images(feed: dict, cache: list[CacheImage],
     return results
 
 
+_MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
 def match_feed_comments(feed: dict, emoticon_dir: Path | None = None,
                         acc_root: Path | None = None) -> list[dict]:
     """关联评论里的表情/图片。
@@ -800,9 +845,12 @@ def match_feed_comments(feed: dict, emoticon_dir: Path | None = None,
     found = []
     for kind in ("likes", "comments"):
         for c in feed.get(kind, []):
+            if not isinstance(c, dict):
+                continue
             for field, sub in (("emoji_md5", "Emoticon"), ("image_md5", "Sns/Img")):
                 md5v = c.get(field)
-                if not md5v or len(md5v) != 32:
+                # 严格 32 位十六进制：非法值（含 ../、通配符、非串）不得进入路径拼接
+                if not isinstance(md5v, str) or not _MD5_HEX_RE.fullmatch(md5v):
                     continue
                 p = _find_cache_file(acc_root, sub, md5v) if acc_root else None
                 found.append({
@@ -814,15 +862,28 @@ def match_feed_comments(feed: dict, emoticon_dir: Path | None = None,
 
 
 def _find_cache_file(acc_root: Path, sub: str, name: str) -> Path | None:
-    """在 ``cache/<月>/<sub>/<前2位>/<name>`` 中查找。"""
-    if not acc_root:
+    """在 ``cache/<月>/<sub>/<前2位>/<name>`` 中查找。
+
+    name 必须是 32 位 hex，且解析后的真实路径必须仍在 cache 根内
+    （resolve + relative_to 边界防护，防符号链接/拼接越界）。"""
+    if not acc_root or not isinstance(name, str) or not _MD5_HEX_RE.fullmatch(name):
         return None
-    cache = acc_root / "cache"
+    cache = Path(acc_root) / "cache"
     if not cache.is_dir():
         return None
+    try:
+        base = cache.resolve()
+        months = sorted(cache.iterdir(), reverse=True)
+    except OSError:
+        return None
     bucket = name[:2]
-    for month in sorted(cache.iterdir(), reverse=True):
+    for month in months:
         p = month / sub / bucket / name
+        try:
+            rp = p.resolve()
+            rp.relative_to(base)
+        except (OSError, ValueError):
+            continue
         if p.is_file():
             return p
     return None
@@ -941,95 +1002,151 @@ def export_image_pool(cache: list[CacheImage], dest_dir: Path,
     dest_dir.mkdir(parents=True, exist_ok=True)
     stat = {"ok": 0, "fail": 0, "bytes": 0}
     for c in cache:
+        # 逐文件异常隔离：任一缓存图片读取/解密/命名/写入抛错只算 fail，
+        # 不让单张坏图中断整池导出。
         try:
-            raw = c.path.read_bytes()
-        except OSError:
-            stat["fail"] += 1
-            _sns_logger.detailed("sns", f"图池导出失败 file={c.name} stage=read")
-            continue
-        body = decrypt_fn(raw) if decrypt_fn else None
-        if body is None:
-            from . import media as _media
-            wxid = _wxid_from_cache_path(c.path)
-            for aes_key, xor_key in _media.candidate_keys(wxid):
-                body, _ct = _media.decrypt_v2_body(raw, aes_key, xor_key)
-                if body:
-                    break
-        if not body:
-            stat["fail"] += 1
-            _sns_logger.detailed("sns", f"图池导出失败 file={c.name} stage=decrypt")
-            continue
-        body = _strip_wechat_tail(body)
-        import datetime as _dt
-        if naming == "time":
-            stamp = _dt.datetime.fromtimestamp(c.mtime).strftime("%Y%m%d_%H%M%S")
-            fname = f"{stamp}_{c.name}.{c.ext}"
-        else:
-            fname = f"{c.name}.{c.ext}"
-        try:
+            try:
+                raw = c.path.read_bytes()
+            except OSError:
+                stat["fail"] += 1
+                _sns_logger.detailed("sns", f"图池导出失败 file={c.name} stage=read")
+                continue
+            try:
+                body = decrypt_fn(raw) if decrypt_fn else None
+            except Exception as e:  # noqa: BLE001
+                stat["fail"] += 1
+                _sns_logger.detailed(
+                    "sns", f"图池导出失败 file={c.name} stage=decrypt "
+                           f"err={type(e).__name__}")
+                continue
+            if body is None:
+                from . import media as _media
+                wxid = _wxid_from_cache_path(c.path)
+                for aes_key, xor_key in _media.candidate_keys(wxid):
+                    body, _ct = _media.decrypt_v2_body(raw, aes_key, xor_key)
+                    if body:
+                        break
+            if not body:
+                stat["fail"] += 1
+                _sns_logger.detailed("sns", f"图池导出失败 file={c.name} stage=decrypt")
+                continue
+            body = _strip_wechat_tail(body)
+            import datetime as _dt
+            if naming == "time":
+                stamp = _dt.datetime.fromtimestamp(c.mtime).strftime("%Y%m%d_%H%M%S")
+                fname = f"{stamp}_{c.name}.{c.ext}"
+            else:
+                fname = f"{c.name}.{c.ext}"
             (dest_dir / fname).write_bytes(body)
             stat["ok"] += 1
             stat["bytes"] += len(body)
         except OSError:
             stat["fail"] += 1
-            _sns_logger.detailed("sns", f"图池导出失败 file={fname} stage=write")
+            _sns_logger.detailed("sns", f"图池导出失败 file={c.name} stage=write")
+        except Exception as e:  # noqa: BLE001 单文件异常隔离
+            stat["fail"] += 1
+            _sns_logger.detailed(
+                "sns", f"图池导出失败 file={c.name} stage=error "
+                       f"err={type(e).__name__}")
     return stat
 
 
 # ── 便捷入口 ────────────────────────────────────────────────────────
 
-def iter_timeline(db_path: Path, desc: bool = True, limit: int | None = None):
+def iter_timeline(db_path: Path, desc: bool = True, limit: int | None = None,
+                  username: str | None = None, usernames=None,
+                  start_tid: int | None = None, end_tid: int | None = None):
     """按 tid 迭代朋友圈动态。
 
     **分页/排序走 tid 即可** —— 因为 tid 内含毫秒时间戳（见 ``sns_id_to_ms``），
     ``ORDER BY tid`` 是主键索引扫描，不必解析 XML 再按 createTime 排序。
+
+    可选 SQL 下推过滤：
+      * ``username`` / ``usernames`` → ``WHERE user_name = ? / IN (...)``
+      * ``start_tid`` / ``end_tid``  → ``WHERE tid >= ? / tid <= ?``（含端点）
+      * ``limit``（正整数）          → ``LIMIT ?``
+    逐行容错：单行 XML/类型/编码异常只跳过该行并计数，不中断整个扫描。
     """
-    import sqlite3
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    con.text_factory = bytes
-    fail_n = 0
+    where, args = [], []
+    if username:
+        where.append("user_name = ?")
+        args.append(str(username))
+    elif usernames is not None:
+        vals = sorted({str(u) for u in usernames if u})
+        if not vals:
+            return
+        where.append("user_name IN (" + ",".join("?" for _ in vals) + ")")
+        args.extend(vals)
+    if start_tid is not None:
+        where.append("tid >= ?")
+        args.append(int(start_tid))
+    if end_tid is not None:
+        where.append("tid <= ?")
+        args.append(int(end_tid))
+    sql = "SELECT tid, user_name, content FROM SnsTimeLine"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY tid " + ("DESC" if desc else "ASC")
     try:
-        sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid " + ("DESC" if desc else "ASC")
-        if limit:
-            sql += f" LIMIT {int(limit)}"
-        for tid, user, content in con.execute(sql):
-            feed = parse_timeline(content)
-            if feed is None:
-                # 审计 §4.7：实测 5684 条有 17 条解析失败，此前静默缺帖。
-                # tid/user/content 均可能是 bytes（text_factory=bytes），必须
-                # errors="replace" 解码；content 片段过脱敏（可能含他人 wxid/昵称）
+        limit_n = int(limit) if limit is not None else None
+    except (TypeError, ValueError):
+        limit_n = None
+    if limit_n is not None and limit_n > 0:
+        sql += " LIMIT ?"
+        args.append(limit_n)
+
+    with open_readonly_db(db_path) as con:
+        con.text_factory = bytes
+        fail_n = 0
+        try:
+            rows = con.execute(sql, args)
+        except sqlite3.Error as e:
+            _sns_logger.warn("sns", f"朋友圈时间线查询失败: {type(e).__name__}: {e}")
+            return
+        for tid, user, content in rows:
+            try:
+                feed = parse_timeline(content)
+                if feed is None:
+                    # 审计 §4.7：实测 5684 条有 17 条解析失败，此前静默缺帖。
+                    # tid/user/content 均可能是 bytes（text_factory=bytes），必须
+                    # errors="replace" 解码；content 片段过脱敏（可能含他人 wxid/昵称）
+                    fail_n += 1
+                    try:
+                        tid_s = (tid.decode("utf-8", "replace")
+                                 if isinstance(tid, (bytes, bytearray)) else tid)
+                        frag = (content[:200] if isinstance(content, (bytes, bytearray))
+                                else (content or "")[:200])
+                        if isinstance(frag, (bytes, bytearray)):
+                            frag = frag.decode("utf-8", "replace")
+                        frag = _sns_logger.desensitize_msg(frag)
+                        _sns_logger.detailed("sns", f"XML解析失败 tid={tid_s} content={frag!r}")
+                    except Exception:  # noqa: BLE001 日志脱敏失败不应影响跳过该行
+                        pass
+                    continue
+                tid_int = int(tid)
+                feed["tid"] = tid_int
+                feed["ts_ms"] = sns_id_to_ms(tid_int)
+                feed["ts"] = feed["ts_ms"] // 1000
+                feed["user_name"] = (
+                    (user or b"").decode("utf-8", "replace")
+                    if isinstance(user, bytes) else (user or ""))
+            except Exception as e:  # noqa: BLE001 逐行容错：单条坏动态不中断扫描
                 fail_n += 1
                 try:
-                    tid_s = (tid.decode("utf-8", "replace")
-                             if isinstance(tid, (bytes, bytearray)) else tid)
-                    frag = (content[:200] if isinstance(content, (bytes, bytearray))
-                            else (content or "")[:200])
-                    if isinstance(frag, (bytes, bytearray)):
-                        frag = frag.decode("utf-8", "replace")
-                    frag = _sns_logger.desensitize_msg(frag)
-                    _sns_logger.detailed("sns", f"XML解析失败 tid={tid_s} content={frag!r}")
-                except Exception:
+                    _sns_logger.detailed(
+                        "sns", f"动态解析异常已跳过 err={type(e).__name__}")
+                except Exception:  # noqa: BLE001 日志失败不应中断逐行容错扫描
                     pass
                 continue
-            feed["tid"] = tid
-            feed["ts_ms"] = sns_id_to_ms(tid)
-            feed["ts"] = feed["ts_ms"] // 1000
-            feed["user_name"] = (user or b"").decode("utf-8", "replace") if isinstance(user, bytes) else (user or "")
             yield feed
         if fail_n:
             _sns_logger.warn("sns", f"朋友圈动态 XML 解析失败 {fail_n} 条被跳过")
-    finally:
-        con.close()
 
 
 def timeline_stats(db_path: Path) -> dict:
     """朋友圈概览统计（全部走 tid，不解析 XML）。"""
-    import sqlite3
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
+    with open_readonly_db(db_path) as con:
         lo, hi, n = con.execute("SELECT MIN(tid), MAX(tid), COUNT(*) FROM SnsTimeLine").fetchone()
-    finally:
-        con.close()
     if not n:
         return {"count": 0}
     return {
@@ -1049,10 +1166,8 @@ def iter_authors(db_path: Path, limit: int | None = None) -> list[dict]:
 
     :return: ``[{username, count, last_tid, last_ts, first_tid, first_ts}]``，按动态数降序
     """
-    import sqlite3
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    con.text_factory = bytes
-    try:
+    with open_readonly_db(db_path) as con:
+        con.text_factory = bytes
         sql = ("SELECT user_name, COUNT(*) AS n, MAX(tid) AS last_tid, MIN(tid) AS first_tid "
                "FROM SnsTimeLine GROUP BY user_name ORDER BY n DESC")
         if limit:
@@ -1069,5 +1184,3 @@ def iter_authors(db_path: Path, limit: int | None = None) -> list[dict]:
                 "first_ts": sns_id_to_seconds(first_tid) if first_tid is not None else 0,
             })
         return out
-    finally:
-        con.close()

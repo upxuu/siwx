@@ -64,19 +64,57 @@ def meta_from_dict(data: dict):
     """从 PLUGIN dict 构造 PluginMeta。兼容扁平写法（name/version 直接在顶层）。"""
     from siwx.plugins.registry import PluginMeta
 
+    if not isinstance(data, dict):
+        return None
     raw = data.get("meta") if isinstance(data.get("meta"), dict) else None
     src = raw or data
     name = str(src.get("name") or "").strip()
     if not name:
         return None
+
+    # requires 必须是字符串列表；类型不对时告警并回退空列表，避免后续
+    # list()/str() 把 123、dict 等非法值静默拆成怪异依赖。
+    raw_requires = src.get("requires")
+    if raw_requires is None:
+        requires = []
+    elif isinstance(raw_requires, (list, tuple)):
+        requires = []
+        for dep in raw_requires:
+            if isinstance(dep, str) and dep.strip():
+                requires.append(dep.strip())
+            else:
+                log.warn("plugin", f"{name}.requires 忽略非字符串依赖: "
+                                   f"{type(dep).__name__}")
+    else:
+        log.warn("plugin", f"{name}.requires 类型非法（"
+                           f"{type(raw_requires).__name__}），已忽略")
+        requires = []
+
+    # api_version 必须是整数；bool/非数字字符串/容器一律回退默认 1。
+    raw_av = src.get("api_version", 1)
+    if raw_av is None or raw_av == "":
+        api_version = 1
+    elif isinstance(raw_av, bool):
+        log.warn("plugin", f"{name}.api_version 类型非法（bool），回退 1")
+        api_version = 1
+    else:
+        try:
+            api_version = int(raw_av)
+            if api_version < 0:
+                raise ValueError("negative api_version")
+        except (TypeError, ValueError):
+            log.warn("plugin", f"{name}.api_version 类型非法（"
+                               f"{type(raw_av).__name__}），回退 1")
+            api_version = 1
+
     return PluginMeta(
         name=name,
         version=str(src.get("version") or "0.0.0"),
         author=str(src.get("author") or ""),
         description=str(src.get("description") or ""),
         homepage=str(src.get("homepage") or ""),
-        requires=list(src.get("requires") or []),
-        api_version=int(src.get("api_version") or 1),
+        requires=requires,
+        api_version=api_version,
     )
 
 
@@ -124,34 +162,38 @@ def _resolve_pages_root(module, explicit, hint, auto, plugin_name: str) -> str:
     return auto
 
 
-def _build_pages(module, meta, entries):
+def _build_pages(module, meta, entries, default_dir: str = ""):
     from siwx.plugins.registry import UiPage
 
-    default_dir = str(getattr(module, "__siwx_pages_dir__", "") or "")
-
+    if not default_dir:
+        default_dir = str(getattr(module, "__siwx_pages_dir__", "") or "")
     out = []
     for i, e in enumerate(entries or []):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "pages", i, e)
             continue
-        name = str(e.get("name") or "").strip()
-        if not name:
-            log.warn("plugin", f"{meta.name}.pages 缺少 name，已跳过")
-            continue
-        pages_dir = e.get("pages_dir") or default_dir
-        out.append(UiPage(
-            name=name,
-            title=str(e.get("title") or name),
-            icon=str(e.get("icon") or "🔌"),
-            order=int(e.get("order") or 100),
-            condition=e.get("condition") or {},
-            pages_dir=str(pages_dir),
-            entry=str(e.get("entry") or "index"),
-            badge=str(e.get("badge") or ""),
-            tip=str(e.get("tip") or ""),
-            group=str(e.get("group") or ""),
-            meta=meta,
-        ))
+        try:
+            name = str(e.get("name") or "").strip()
+            if not name:
+                log.warn("plugin", f"{meta.name}.pages 缺少 name，已跳过")
+                continue
+            pages_dir = e.get("pages_dir") or default_dir
+            out.append(UiPage(
+                name=name,
+                title=str(e.get("title") or name),
+                icon=str(e.get("icon") or "🔌"),
+                order=int(e.get("order") or 100),
+                condition=e.get("condition") or {},
+                pages_dir=str(pages_dir),
+                entry=str(e.get("entry") or "index"),
+                badge=str(e.get("badge") or ""),
+                tip=str(e.get("tip") or ""),
+                group=str(e.get("group") or ""),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.pages[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -163,21 +205,25 @@ def _build_renderers(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "renderers", i, e)
             continue
-        fn = resolve_callable(module, e.get("render"))
-        if fn is None:
-            log.warn("plugin", f"{meta.name}.renderers 无法解析 render="
-                               f"{e.get('render')!r}，已跳过")
-            continue
-        types = e.get("local_types") or []
-        if isinstance(types, int):
-            types = [types]
-        out.append(Renderer(
-            local_types=[int(t) for t in types],
-            render=fn,
-            kind=str(e.get("kind") or ""),
-            priority=int(e.get("priority") or 0),
-            meta=meta,
-        ))
+        try:
+            fn = resolve_callable(module, e.get("render"))
+            if fn is None:
+                log.warn("plugin", f"{meta.name}.renderers 无法解析 render="
+                                   f"{e.get('render')!r}，已跳过")
+                continue
+            types = e.get("local_types") or []
+            if isinstance(types, int):
+                types = [types]
+            out.append(Renderer(
+                local_types=[int(t) for t in types],
+                render=fn,
+                kind=str(e.get("kind") or ""),
+                priority=int(e.get("priority") or 0),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.renderers[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -189,19 +235,23 @@ def _build_decorators(module, meta, entries, default_hot=False, hook="decorators
         if not isinstance(e, dict):
             _skip_non_dict(meta, hook, i, e)
             continue
-        fn = resolve_callable(module, e.get("decorate"))
-        if fn is None:
-            log.warn("plugin", f"{meta.name} 装饰器无法解析 decorate="
-                               f"{e.get('decorate')!r}，已跳过")
-            continue
-        out.append(Decorator(
-            decorate=fn,
-            name=str(e.get("name") or meta.name),
-            priority=int(e.get("priority") or 0),
-            timeout_ms=int(e.get("timeout_ms") or 50),
-            hot=bool(e.get("hot", default_hot)),
-            meta=meta,
-        ))
+        try:
+            fn = resolve_callable(module, e.get("decorate"))
+            if fn is None:
+                log.warn("plugin", f"{meta.name} 装饰器无法解析 decorate="
+                                   f"{e.get('decorate')!r}，已跳过")
+                continue
+            out.append(Decorator(
+                decorate=fn,
+                name=str(e.get("name") or meta.name),
+                priority=int(e.get("priority") or 0),
+                timeout_ms=int(e.get("timeout_ms") or 50),
+                hot=bool(e.get("hot", default_hot)),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.{hook}[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -214,23 +264,30 @@ def _build_settings(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "settings", i, e)
             continue
-        key = str(e.get("key") or "").strip()
-        if not key or key in seen:
-            log.warn("plugin", f"{meta.name}.settings 键缺失或重复: {key!r}")
-            continue
-        seen.add(key)
-        out.append(SettingItem(
-            plugin=meta.name,
-            group=str(e.get("group") or meta.name),
-            key=key,
-            type=str(e.get("type") or "str").lower(),
-            label=str(e.get("label") or key),
-            default=e.get("default"),
-            choices=list(e.get("choices") or []),
-            min=e.get("min"), max=e.get("max"),
-            help=str(e.get("help") or ""),
-            meta=meta,
-        ))
+        try:
+            key = str(e.get("key") or "").strip()
+            if not key or key in seen:
+                log.warn("plugin", f"{meta.name}.settings 键缺失或重复: {key!r}")
+                continue
+            seen.add(key)
+            choices = e.get("choices") or []
+            if not isinstance(choices, (list, tuple)):
+                raise TypeError("choices 不是列表")
+            out.append(SettingItem(
+                plugin=meta.name,
+                group=str(e.get("group") or meta.name),
+                key=key,
+                type=str(e.get("type") or "str").lower(),
+                label=str(e.get("label") or key),
+                default=e.get("default"),
+                choices=list(choices),
+                min=e.get("min"), max=e.get("max"),
+                help=str(e.get("help") or ""),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.settings[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -250,26 +307,30 @@ def _build_themes(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "themes", i, e)
             continue
-        name = str(e.get("name") or "").strip()
-        spec = e.get("css") or e.get("fn")
-        if not name or not spec:
-            log.warn("plugin", f"{meta.name}.themes 条目缺少 name/css，已跳过")
-            continue
-        prio = int(e.get("priority") or 0)
-
-        fn = resolve_callable(module, spec) if isinstance(spec, str) else spec
-        if callable(fn):
-            # 函数形态：内联 CSS 文本
-            out.append(GenericHook(fn=fn, name=name, key="", priority=prio, meta=meta))
-        elif isinstance(spec, str):
-            # 文件名形态：只允许纯文件名（防路径穿越），由宿主注入 <link>
-            if "/" in spec or "\\" in spec or ".." in spec:
-                log.warn("plugin", f"{meta.name}.themes 的 css 含路径分隔符，已跳过")
+        try:
+            name = str(e.get("name") or "").strip()
+            spec = e.get("css") or e.get("fn")
+            if not name or not spec:
+                log.warn("plugin", f"{meta.name}.themes 条目缺少 name/css，已跳过")
                 continue
-            out.append(GenericHook(fn=lambda: "", name=name, key=spec,
-                                   priority=prio, meta=meta))
-        else:
-            log.warn("plugin", f"{meta.name}.themes 的 css 类型不支持，已跳过")
+            prio = int(e.get("priority") or 0)
+
+            fn = resolve_callable(module, spec) if isinstance(spec, str) else spec
+            if callable(fn):
+                # 函数形态：内联 CSS 文本
+                out.append(GenericHook(fn=fn, name=name, key="", priority=prio, meta=meta))
+            elif isinstance(spec, str):
+                # 文件名形态：只允许纯文件名（防路径穿越），由宿主注入 <link>
+                if "/" in spec or "\\" in spec or ".." in spec:
+                    log.warn("plugin", f"{meta.name}.themes 的 css 含路径分隔符，已跳过")
+                    continue
+                out.append(GenericHook(fn=lambda: "", name=name, key=spec,
+                                       priority=prio, meta=meta))
+            else:
+                log.warn("plugin", f"{meta.name}.themes 的 css 类型不支持，已跳过")
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.themes[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -281,17 +342,24 @@ def _build_cli(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "cli", i, e)
             continue
-        name = str(e.get("name") or "").strip()
-        fn = resolve_callable(module, e.get("handler"))
-        if not name or fn is None:
-            log.warn("plugin", f"{meta.name}.cli 无效条目（name={name!r}）")
-            continue
-        out.append(CliCommand(
-            name=name, handler=fn,
-            help=str(e.get("help") or ""),
-            args=list(e.get("args") or []),
-            meta=meta,
-        ))
+        try:
+            name = str(e.get("name") or "").strip()
+            fn = resolve_callable(module, e.get("handler"))
+            if not name or fn is None:
+                log.warn("plugin", f"{meta.name}.cli 无效条目（name={name!r}）")
+                continue
+            args = e.get("args") or []
+            if not isinstance(args, (list, tuple)):
+                raise TypeError("args 不是列表")
+            out.append(CliCommand(
+                name=name, handler=fn,
+                help=str(e.get("help") or ""),
+                args=list(args),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.cli[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -303,18 +371,22 @@ def _build_after_export(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "after_export", i, e)
             continue
-        fn = resolve_callable(module, e.get("run"))
-        if fn is None:
-            log.warn("plugin", f"{meta.name}.after_export 无法解析 run，已跳过")
-            continue
-        when = str(e.get("when") or "before_zip")
-        if when not in ("before_zip", "after_zip"):
-            log.warn("plugin", f"{meta.name}.after_export when={when!r} 非法，"
-                               f"回退 before_zip")
-            when = "before_zip"
-        out.append(AfterExport(run=fn, when=when,
-                               name=str(e.get("name") or meta.name),
-                               priority=int(e.get("priority") or 0), meta=meta))
+        try:
+            fn = resolve_callable(module, e.get("run"))
+            if fn is None:
+                log.warn("plugin", f"{meta.name}.after_export 无法解析 run，已跳过")
+                continue
+            when = str(e.get("when") or "before_zip")
+            if when not in ("before_zip", "after_zip"):
+                log.warn("plugin", f"{meta.name}.after_export when={when!r} 非法，"
+                                   f"回退 before_zip")
+                when = "before_zip"
+            out.append(AfterExport(run=fn, when=when,
+                                   name=str(e.get("name") or meta.name),
+                                   priority=int(e.get("priority") or 0), meta=meta))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.after_export[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -326,24 +398,28 @@ def _build_mcp(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "mcp_tools", i, e)
             continue
-        name = str(e.get("name") or "").strip()
-        fn = resolve_callable(module, e.get("handler"))
-        if not name or fn is None:
-            log.warn("plugin", f"{meta.name}.mcp_tools 无效条目（name={name!r}）")
-            continue
-        schema = e.get("inputSchema") or e.get("input_schema") or {}
-        if not isinstance(schema, dict):
-            # 非 dict 的 schema 静默置空会让 MCP 工具无法正确传参
-            log.warn("plugin", f"{meta.name}.mcp_tools[{name}].inputSchema 非 dict"
-                               f"（{type(schema).__name__}），已置空")
-            schema = {}
-        out.append(McpTool(
-            name=name,
-            description=str(e.get("description") or ""),
-            handler=fn,
-            input_schema=schema,
-            meta=meta,
-        ))
+        try:
+            name = str(e.get("name") or "").strip()
+            fn = resolve_callable(module, e.get("handler"))
+            if not name or fn is None:
+                log.warn("plugin", f"{meta.name}.mcp_tools 无效条目（name={name!r}）")
+                continue
+            schema = e.get("inputSchema") or e.get("input_schema") or {}
+            if not isinstance(schema, dict):
+                # 非 dict 的 schema 静默置空会让 MCP 工具无法正确传参
+                log.warn("plugin", f"{meta.name}.mcp_tools[{name}].inputSchema 非 dict"
+                                   f"（{type(schema).__name__}），已置空")
+                schema = {}
+            out.append(McpTool(
+                name=name,
+                description=str(e.get("description") or ""),
+                handler=fn,
+                input_schema=schema,
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.mcp_tools[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -355,16 +431,20 @@ def _build_export(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "export_formats", i, e)
             continue
-        fmt = str(e.get("fmt") or "").strip().lower()
-        fn = resolve_callable(module, e.get("writer"))
-        if not fmt or fn is None:
-            log.warn("plugin", f"{meta.name}.export_formats 无效条目（fmt={fmt!r}）")
-            continue
-        out.append(ExportFormat(
-            fmt=fmt, ext=str(e.get("ext") or fmt), writer=fn,
-            label=str(e.get("label") or fmt),
-            streaming=bool(e.get("streaming", True)), meta=meta,
-        ))
+        try:
+            fmt = str(e.get("fmt") or "").strip().lower()
+            fn = resolve_callable(module, e.get("writer"))
+            if not fmt or fn is None:
+                log.warn("plugin", f"{meta.name}.export_formats 无效条目（fmt={fmt!r}）")
+                continue
+            out.append(ExportFormat(
+                fmt=fmt, ext=str(e.get("ext") or fmt), writer=fn,
+                label=str(e.get("label") or fmt),
+                streaming=bool(e.get("streaming", True)), meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.export_formats[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -376,14 +456,18 @@ def _build_keys(module, meta, entries):
         if not isinstance(e, dict):
             _skip_non_dict(meta, "key_strategies", i, e)
             continue
-        fn = resolve_callable(module, e.get("fn") or e.get("extract"))
-        if fn is None:
-            log.warn("plugin", f"{meta.name}.key_strategies 无法解析 fn，已跳过")
-            continue
-        out.append(KeyStrategy(
-            name=str(e.get("name") or meta.name), fn=fn,
-            process_dependent=bool(e.get("process_dependent", False)), meta=meta,
-        ))
+        try:
+            fn = resolve_callable(module, e.get("fn") or e.get("extract"))
+            if fn is None:
+                log.warn("plugin", f"{meta.name}.key_strategies 无法解析 fn，已跳过")
+                continue
+            out.append(KeyStrategy(
+                name=str(e.get("name") or meta.name), fn=fn,
+                process_dependent=bool(e.get("process_dependent", False)), meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.key_strategies[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -398,21 +482,25 @@ def _build_generic(module, meta, entries, fn_keys, hook="hook"):
         if not isinstance(e, dict):
             _skip_non_dict(meta, hook, i, e)
             continue
-        fn = None
-        for k in fn_keys:
-            fn = resolve_callable(module, e.get(k))
-            if fn is not None:
-                break
-        if fn is None:
-            log.warn("plugin", f"{meta.name} hook 无法解析函数（{fn_keys[0]}），已跳过")
-            continue
-        out.append(GenericHook(
-            fn=fn,
-            name=str(e.get("name") or meta.name),
-            key=str(e.get("kind") or e.get("key") or ""),
-            priority=int(e.get("priority") or 0),
-            meta=meta,
-        ))
+        try:
+            fn = None
+            for k in fn_keys:
+                fn = resolve_callable(module, e.get(k))
+                if fn is not None:
+                    break
+            if fn is None:
+                log.warn("plugin", f"{meta.name} hook 无法解析函数（{fn_keys[0]}），已跳过")
+                continue
+            out.append(GenericHook(
+                fn=fn,
+                name=str(e.get("name") or meta.name),
+                key=str(e.get("kind") or e.get("key") or ""),
+                priority=int(e.get("priority") or 0),
+                meta=meta,
+            ))
+        except Exception as ex:
+            log.warn("plugin", f"{meta.name}.{hook}[{i}] 非法条目已跳过: "
+                               f"{type(ex).__name__}: {ex}")
     return out
 
 
@@ -452,12 +540,12 @@ def register_plugin(module, registry, data: dict) -> dict:
         str(getattr(module, "__siwx_pages_dir__", "") or ""),
         meta.name,
     )
-    for entry in data.get("pages") or []:
-        if isinstance(entry, dict) and not entry.get("pages_dir"):
-            entry["pages_dir"] = default_pages_dir
+    # 注意：不原地修改插件传入的 PLUGIN 字典（含其中 pages 条目）——默认
+    # pages_dir 由 _build_pages 在构造 UiPage 时补齐。
 
     builders = (
-        ("pages", lambda: _build_pages(module, meta, data.get("pages"))),
+        ("pages", lambda: _build_pages(module, meta, data.get("pages"),
+                                       default_pages_dir)),
         ("renderers", lambda: _build_renderers(module, meta, data.get("renderers"))),
         ("message_decorators", lambda: _build_decorators(
             module, meta, data.get("message_decorators"),
@@ -532,7 +620,15 @@ def register_plugin(module, registry, data: dict) -> dict:
             counts[hook_name] = got
 
     # 蓝图单独处理（支持字符串函数名 / Blueprint 对象 / 工厂函数 / dict 包壳）
-    for bp in (data.get("api_blueprints") or []):
+    raw_bps = data.get("api_blueprints")
+    if isinstance(raw_bps, (str, dict)):
+        raw_bps = [raw_bps]
+    elif not isinstance(raw_bps, (list, tuple)):
+        if raw_bps:
+            log.warn("plugin", f"{meta.name}.api_blueprints 类型非法"
+                               f"（{type(raw_bps).__name__}），已忽略")
+        raw_bps = []
+    for bp in raw_bps:
         try:
             from siwx.plugins.registry import ApiBlueprint
             if isinstance(bp, dict):
@@ -590,9 +686,13 @@ def _is_duplicate(target, item) -> bool:
     for existing in target.items:
         if _dup_key(existing) == key:
             return True
-    # 页面额外与内置页名比对（前端也会挡一层，这里是服务端保证）
-    if isinstance(item, object) and getattr(item, "name", None) in BUILTIN_PAGE_NAMES:
-        return True
+    # 仅页面与内置页名比对（前端也会挡一层，这里是服务端保证）。
+    # 旧实现写成 isinstance(item, object) 恒真：任何名字恰好叫 chat/export
+    # 的非页面条目（CLI 命令、MCP 工具等）都会被误判为冲突。
+    if getattr(item, "name", None) in BUILTIN_PAGE_NAMES:
+        from siwx.plugins.registry import UiPage
+        if isinstance(item, UiPage):
+            return True
     return False
 
 

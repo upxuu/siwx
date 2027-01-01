@@ -56,11 +56,18 @@ class IsolatedRootCase(unittest.TestCase):
 
     @staticmethod
     def clear_caches():
-        from siwx import api_chat, paths
+        from siwx import chat_store, media, paths
         paths._PATH_CACHE.clear()
-        api_chat._SHARD_INDEX.clear()
-        api_chat._CONTACT_CACHE.clear()
-        api_chat._SESSION_CACHE.clear()
+        chat_store._SHARD_INDEX.clear()
+        chat_store._CONTACT_CACHE.clear()
+        chat_store._SESSION_CACHE.clear()
+        chat_store._CONTACT_EXISTS_CACHE.clear()
+        media._BACKUP_INDEX.clear()
+        media._CACHE_ROOTS_MEMO.clear()
+        media._KVCOMM_CODES_MEMO.clear()
+        media._VIDEO_IDX_MEMO.clear()
+        media._HARDLINK_META_CACHE.clear()
+        media._KEY_FILE_MEMO.update({"path": None, "sig": None, "data": None})
         try:
             from siwx.plugins.registry import registry
         except Exception:

@@ -165,7 +165,8 @@ def _try_candidates(cands, page1_by_salt, key_map, attrib, strategy, log):
         targets.extend(s for s in page1_by_salt if s not in key_map and s != emb_salt)
         for salt in targets:
             if verify_enc_key(kb, page1_by_salt[salt]):
-                log(f"  [{strategy}] salt={salt[:16]}… 已验证 (key={key_hex[:8]}…)")
+                # 严禁把 key/掩码内容写进任务日志（含前缀）；只报 salt 掩码
+                log(f"  [{strategy}] salt={salt[:16]}… 已验证")
                 key_map[salt] = key_hex
                 attrib[salt] = strategy
                 found += 1
@@ -543,7 +544,8 @@ def extract(ctx) -> int:
                 # 逐 blob 试；方法按 hexrun → x'' 字面量 → 已知明文 → 打分递进。
                 mask, how = _recover_mask_all(blobs, check, dbg)
                 if mask is not None:
-                    log(f"[cipher] 求解掩码({how}): {mask.hex()}")
+                    # 完整掩码 hex 不落任务日志（可逆推出配置内容）
+                    log(f"[cipher] 求解掩码成功({how})")
                     pid_found = True
                 else:
                     # 4.1.x 从未走到这里；4.2 失败必须可见且可反馈（不含密钥）

@@ -12,6 +12,7 @@
 设计说明：统计计算成本较高（需扫全部分片），因此 `/overview` 默认走
 `stats.compute_stats()` 的签名缓存；只有显式 `refresh=1` 或 POST /refresh 才重算。
 """
+import datetime
 import re
 import traceback
 
@@ -23,7 +24,7 @@ from siwx import stats as _stats
 
 bp = Blueprint("stats_api", __name__, url_prefix="/api/stats")
 
-_DATE_RE = re.compile(r"^(\d{4})-(\d{2})(?:-(\d{2}))?")
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})(?:-(\d{2}))?$")
 
 
 def _stats_log():
@@ -35,18 +36,23 @@ def _stats_log():
 
 
 def _date_arg(name: str):
-    """把 `YYYY-MM` / `YYYY-MM-DD` 归一化；非法输入返回 None。"""
+    """把 `YYYY-MM` / `YYYY-MM-DD` 归一化；非法输入抛 ValueError（调用方转 400）。"""
     v = (request.args.get(name) or "").strip()
     if not v:
         return None
-    m = _DATE_RE.match(v)
+    m = _DATE_RE.fullmatch(v)
     if not m:
-        return None
+        raise ValueError(name)
     y, mo = int(m.group(1)), int(m.group(2))
-    day = int(m.group(3) or 1)
-    if not (1 <= mo <= 12) or not (1 <= day <= 31) or not (1970 <= y <= 2999):
-        return None
-    return f"{y:04d}-{mo:02d}-{day:02d}" if m.group(3) else f"{y:04d}-{mo:02d}"
+    has_day = m.group(3) is not None
+    day = int(m.group(3)) if has_day else 1
+    if not (1970 <= y <= 2999):
+        raise ValueError(name)
+    try:
+        datetime.date(y, mo, day)
+    except ValueError:
+        raise ValueError(name) from None
+    return f"{y:04d}-{mo:02d}-{day:02d}" if has_day else f"{y:04d}-{mo:02d}"
 
 
 @bp.get("/accounts")
@@ -73,8 +79,11 @@ def overview():
     account = request.args.get("account", "")
     if not account:
         return jsonify({"error": "缺少 account 参数"}), 400
-    start = _date_arg("start")
-    end = _date_arg("end")
+    try:
+        start = _date_arg("start")
+        end = _date_arg("end")
+    except ValueError as e:
+        return jsonify({"error": f"日期参数 {e} 非法（应为 YYYY-MM 或 YYYY-MM-DD 的有效日期）"}), 400
     if start and end and start > end:
         start, end = end, start          # 容错：用户把起止填反了
     force = request.args.get("refresh") == "1"
@@ -109,8 +118,14 @@ def types():
 @bp.post("/refresh")
 def refresh():
     """强制清除统计缓存并重算。"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    elif not isinstance(data, dict):
+        return jsonify({"error": "请求体必须是 JSON 对象"}), 400
     account = data.get("account") or ""
+    if account and not isinstance(account, str):
+        return jsonify({"error": "account 必须为字符串"}), 400
     try:
         _stats.clear_cache(account or None)
         if not account:

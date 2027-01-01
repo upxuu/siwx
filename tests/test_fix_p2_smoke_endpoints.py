@@ -1,15 +1,15 @@
 """P2-15：/api/plugins 端点群与导出 start/download 的 HTTP 级冒烟测试。
 
-此前 grep `/api/plugins` 在 tests/ 零命中，plugin_asset 的路径穿越校验
+此前 `/api/plugins` 在 tests/ 缺乏覆盖，plugin_asset 的路径穿越校验
 （安全相关）与 /api/export/download 的 400/404/200 行为均无直接回归。
 
-说明（与任务描述的路由名对齐现实）：
-- /api/plugins 群实际路由为 GET ""（列表）、GET /pages、GET|POST /settings、
-  GET /assets/<plugin>/<path:filename>（api_plugins.py 没有 enable/disable
-  端点——插件启停靠 .disabled 文件，不走 HTTP）；
-- /api/export/start 并不存在：导出任务通过 POST /api/run（mode=export）
-  复用全局 /api/job 单槽（见 server.py），产物下载走 GET /api/export/download。
-  本套件按真实路由覆盖：参数校验 400、起任务→轮询→下载产物（exporter mock）。
+说明（与当前路由对齐）：
+- 本套件覆盖 GET /api/plugins（列表）、GET /api/plugins/pages、
+  GET|POST /api/plugins/settings、GET /api/plugins/assets/<plugin>/<path:filename>；
+  插件启停端点 POST /api/plugins/<name>/{disable,enable} 已单独在
+  tests/test_audit_a1_a4.py 覆盖。
+- 导出任务通过 POST /api/run（mode=export）复用全局 /api/job 单槽（见 server.py），
+  产物下载走 GET /api/export/download；本套件覆盖参数校验 400、起任务→轮询→下载产物。
 
 全部使用合成数据（wxid_example_01 / 临时目录），不读真实微信库，
 不写真实用户配置（LOCALAPPDATA 重定向到临时目录）。
@@ -44,12 +44,12 @@ class FakeModule:
 
 def _reset_server_job():
     """复位 server 的全局任务槽，避免后台线程污染同进程后续用例。"""
-    from siwx import server
-    server._job.update({"running": False, "mode": "", "done": False,
-                        "ok": False, "logs": [], "report": None,
-                        "error": None, "export_dir": None,
-                        "progress": {"pct": 0, "msg": ""}})
-    server._LOG_RING.clear()
+    from siwx import jobs
+    jobs._job.update({"running": False, "mode": "", "done": False,
+                      "ok": False, "logs": [], "report": None,
+                      "error": None, "export_dir": None,
+                      "progress": {"pct": 0, "msg": ""}})
+    jobs._LOG_RING.clear()
 
 
 class PluginsApiSmokeBase(IsolatedRootCase):
@@ -366,7 +366,7 @@ class TestExportStartViaRun(IsolatedRootCase):
         """无账号可用：start 受理、任务以 ok=False 收场且错误进 error 字段。"""
         from siwx import server
         client = server.app.test_client()
-        with mock.patch("siwx.server.find_wechat_data_dirs",
+        with mock.patch("siwx.jobs.find_wechat_data_dirs",
                         return_value=[]):
             r = client.post("/api/run", json={
                 "mode": "export",

@@ -39,16 +39,36 @@ NAMES: tuple = (
 )
 
 _CACHE: dict = {}
+_MISSING_WARNED = False
 
 
-@functools.lru_cache(maxsize=1)
 def load_faces() -> dict:
-    """name -> base64 编码的 PNG（不带 dataURI 前缀），进程内缓存。"""
+    """name -> base64 编码的 PNG（不带 dataURI 前缀），进程内缓存。
+
+    空结果（素材目录缺失/全部读取失败）不永久缓存：下次调用会重试，
+    避免安装包缺资源时整个进程生命周期内表情永久空白。缺失素材只 warn 一次。"""
+    global _MISSING_WARNED
     if not _CACHE:
+        missing = 0
         for i, name in enumerate(NAMES):
             p = _ASSETS / f"f{i:03d}.png"
-            if p.exists():
-                _CACHE[name] = base64.b64encode(p.read_bytes()).decode("ascii")
+            try:
+                if p.is_file():
+                    _CACHE[name] = base64.b64encode(p.read_bytes()).decode("ascii")
+                else:
+                    missing += 1
+            except OSError:
+                missing += 1
+        if missing and not _MISSING_WARNED:
+            _MISSING_WARNED = True
+            try:
+                from siwx import logger as _logger
+                _logger.warn(
+                    "export",
+                    f"微信小黄脸素材缺失 {missing}/{len(NAMES)} 个"
+                    f"（素材目录 {_ASSETS.name}），缺失表情将按纯文本显示")
+            except Exception:  # noqa: BLE001  日志失败不影响加载
+                pass
     return _CACHE
 
 

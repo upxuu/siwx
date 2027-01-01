@@ -5,22 +5,23 @@
   - 门禁：微信进程必须退出；密钥必须覆盖目标库；
   - 每次写路径 = 冷备份（SHA-256 + manifest）→ 副本上手术（解密→单事务→
     保 salt 重加密→解密回读校验→integrity_check）→ 原子替换；
-  - 失败点全程原库未动；--rollback <stamp> 一键还原。
+  - 失败点全程原库未动；rollback --stamp <stamp> 一键还原。
 
 子命令：
-  backup   只备份指定会话的 text 消息为 .siwxpack（复用 backup.run_backup）
-  delete   【模拟缺失】在副本上删掉目标会话 N 条 text（记录到冷备 manifest，
-           供随后 merge 补回——模拟"另一设备有、本机已删"的场景）
+  backup   只备份指定会话的 text 消息为 .siwxpack（复用 backup.run_backup；从 stdin 读密码）
+  delete   【模拟缺失】先冷备，再在**真微信库**上删掉目标会话 N 条 text
+           （或 --sids 指定），已删 server_id 记录到冷备目录 removed.json，
+           供随后 merge 补回——模拟"另一设备有、本机已删"的场景
   analyze  包 vs 微信真库的只读 diff（将恢复/已存在）
   merge    把包内缺失的 text 合并进微信真库（Name2Id 重映射/重编号/seq 校准）
   rollback 从冷备还原指定会话涉及的库
 
 用法：
-  python scripts/diag_merge_to_wechat.py backup --chat <username> --password-stdin
+  python scripts/diag_merge_to_wechat.py backup --chat <username> [--types 1]
   python scripts/diag_merge_to_wechat.py delete --chat <username> --count 3
-  python scripts/diag_merge_to_wechat.py analyze --pack <file>
-  python scripts/diag_merge_to_wechat.py merge  --pack <file> --chat <username>
-  python scripts/diag_merge_to_wechat.py rollback --stamp <dir>
+  python scripts/diag_merge_to_wechat.py analyze --pack <file> --chat <username> --password <pw>
+  python scripts/diag_merge_to_wechat.py merge  --pack <file> --chat <username> --password <pw>
+  python scripts/diag_merge_to_wechat.py rollback --stamp <stamp>
 """
 import argparse
 import hashlib
@@ -104,18 +105,30 @@ def backup_root():
     return _paths.data_dir() / "wechat_backup"
 
 
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def cold_backup(db_path: Path, note: dict) -> Path:
     """文件级冷备份 + manifest（sha256/salt/note）。返回会话目录。"""
-    stamp = time.strftime("%Y%m%d_%H%M%S")
+    base = time.strftime("%Y%m%d_%H%M%S")
+    stamp = base
+    idx = 1
+    while (backup_root() / stamp).exists():
+        stamp = f"{base}_{idx}"
+        idx += 1
     bdir = backup_root() / stamp
     bdir.mkdir(parents=True, exist_ok=True)
     dest = bdir / db_path.name
     shutil.copy2(db_path, dest)
-    h = hashlib.sha256()
-    h.update(dest.read_bytes())
-    raw = db_path.read_bytes()
-    meta = {"original": str(db_path), "sha256": h.hexdigest(),
-            "salt": raw[:16].hex(), "note": note,
+    with db_path.open("rb") as f:
+        salt = f.read(16).hex()
+    meta = {"original": str(db_path), "sha256": sha256_file(dest),
+            "salt": salt, "note": note,
             "time": datetime.now().isoformat(timespec="seconds")}
     (bdir / "manifest.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -127,58 +140,58 @@ def cold_backup(db_path: Path, note: dict) -> Path:
 def rewrite_db(db_path: Path, key: bytes, mutate, log=print):
     """安全写路径：副本解密 → mutate(明文连接) → 校验 → 保 salt 重加密 →
     解密回读比对 → 原子替换。任何失败原库未动。"""
-    raw = db_path.read_bytes()
-    salt = raw[:16]
+    with db_path.open("rb") as f:
+        salt = f.read(16)
     work = _paths.data_dir() / "merge_work"
     work.mkdir(parents=True, exist_ok=True)
     plain = work / (db_path.stem + "_plain.db")
-    enc = work / (db_path.stem + "_enc.db")
-    decrypt_database(db_path, plain, key)
-    c = _conn(plain)
-    stats = {}
-    try:
-        c.execute("BEGIN IMMEDIATE")
-        mutate(c, stats)
-        c.execute("COMMIT")
-    except Exception:
-        try:
-            c.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        _finish(c)
-    cleanup_sidecars(plain)
-    log(f"[rewrite] 明文修改完成: {stats}")
-    ic = sqlite3.connect(str(plain))
-    try:
-        chk = ic.execute("PRAGMA integrity_check").fetchone()[0]
-    finally:
-        ic.close()
-    if chk != "ok":
-        die(f"明文 integrity_check 失败: {chk}")
+    back = work / (db_path.stem + "_back.db")
     # 加密产物必须落在目标同目录：os.replace 的原子性只在同一卷成立
     # （实测 C 盘 work → D 盘微信库 WinError 17）
     enc = db_path.with_name(db_path.name + ".siwx.part")
-    encrypt_database(plain, enc, key, salt=salt)
-    if not verify_enc_key(key, enc.read_bytes()[:4096]):
-        die("重加密产物 page-1 HMAC 校验失败")
-    back = work / (db_path.stem + "_back.db")
-    decrypt_database(enc, back, key)
-    c1 = sqlite3.connect(str(plain))
-    c2 = sqlite3.connect(str(back))
-    h1 = hashlib.sha256(plain.read_bytes()).hexdigest()
-    h2 = hashlib.sha256(back.read_bytes()).hexdigest()
-    c1.close()
-    c2.close()
-    if h1 != h2:
-        die("解密回读与明文不一致（往返哈希不等）")
-    log("[rewrite] 往返校验通过 → 原子替换")
-    os_replace(enc, db_path)
-    for p in (plain, back):
-        p.unlink(missing_ok=True)
-        cleanup_sidecars(p)
-    return stats
+    try:
+        decrypt_database(db_path, plain, key)
+        c = _conn(plain)
+        stats = {}
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            mutate(c, stats)
+            c.execute("COMMIT")
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            _finish(c)
+        cleanup_sidecars(plain)
+        log(f"[rewrite] 明文修改完成: {stats}")
+        ic = sqlite3.connect(str(plain))
+        try:
+            chk = ic.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            ic.close()
+        if chk != "ok":
+            die(f"明文 integrity_check 失败: {chk}")
+        encrypt_database(plain, enc, key, salt=salt)
+        with enc.open("rb") as f:
+            head = f.read(4096)
+        if not verify_enc_key(key, head):
+            die("重加密产物 page-1 HMAC 校验失败")
+        decrypt_database(enc, back, key)
+        if sha256_file(plain) != sha256_file(back):
+            die("解密回读与明文不一致（往返哈希不等）")
+        log("[rewrite] 往返校验通过 → 原子替换")
+        os_replace(enc, db_path)
+        # 目标已整体重写，清理旧库残留边车文件，防旧 -wal 配新主库损坏
+        cleanup_sidecars(db_path)
+        return stats
+    finally:
+        enc.unlink(missing_ok=True)
+        for p in (plain, back):
+            p.unlink(missing_ok=True)
+            cleanup_sidecars(p)
 
 
 def os_replace(src: Path, dst: Path):
@@ -262,6 +275,8 @@ def cmd_delete(args):
                     die(f"server_id 后缀 {w} 命中 {len(hit)} 条（需唯一）")
                 picks.append(hit[0])
         else:
+            if args.count < 1:
+                die("--count 必须 >= 1")
             rows = c.execute(
                 f"SELECT local_id, server_id, create_time, message_content, "
                 f"local_type FROM [{tbl}] WHERE (local_type & 0xFFFF)=1 "
@@ -290,9 +305,6 @@ def cmd_analyze(args):
     wxid, db_dir, entries = pick_account(store)[:3]
     rel_map = {e.rel.replace("\\", "/"): e for e in entries}
     _CTX["store"] = store
-    tmp = _paths.data_dir() / "merge_probe"
-    manifest = None
-    # 找包：优先 exports 下最新的
     pack = Path(args.pack)
     if not pack.is_file():
         die(f"包不存在: {pack}")
@@ -312,19 +324,19 @@ def cmd_analyze(args):
             f"SELECT server_id FROM [{tbl}]")}
         c.close()
     pack_sids = set()
-    pack_rows = []
-    for p in sorted((stage / "payload" / "message").glob("message_*.db")):
-        if "restore" in p.name:
-            continue
-        c = sqlite3.connect(str(p))
-        try:
-            pack_sids |= {r[0] for r in c.execute(
-                f"SELECT server_id FROM [{tbl}]")}
-            pack_rows += c.execute(
-                f"SELECT {', '.join(MSG_COLUMNS)} FROM [{tbl}]").fetchall()
-        except sqlite3.Error:
-            pass
-        c.close()
+    msg_dir = stage / "payload" / "message"
+    if msg_dir.is_dir():
+        for p in sorted(msg_dir.glob("message_*.db")):
+            if "restore" in p.name:
+                continue
+            c = sqlite3.connect(str(p))
+            try:
+                pack_sids |= {r[0] for r in c.execute(
+                    f"SELECT server_id FROM [{tbl}]")}
+            except sqlite3.Error:
+                pass
+            finally:
+                c.close()
     missing = pack_sids - live_sids
     print(f"包内 {len(pack_sids)} 条 / 真库 {len(live_sids)} 条 / "
           f"缺失 {len(missing)} 条（将恢复）")
@@ -339,34 +351,46 @@ def cmd_merge(args):
     wxid, db_dir, entries = pick_account(store)[:3]
     rel_map = {e.rel.replace("\\", "/"): e for e in entries}
     _CTX["store"] = store
+    pack = Path(args.pack)
+    if not pack.is_file():
+        die(f"包不存在: {pack}")
     tbl, shards = find_shards(rel_map, args.chat)
     if not shards:
         die("目标会话在微信库中没有消息表——被删会话请走恢复分片路径")
-    pack = Path(args.pack)
     stage = _paths.data_dir() / "merge_stage"
-    if not (stage / "payload").is_dir():
-        read_pack(pack, args.password, stage / "payload")
-    # 包内目标会话行
-    pack_rows, pack_senders = [], {}
-    for p in sorted((stage / "payload" / "message").glob("message_*.db")):
-        c = sqlite3.connect(str(p))
-        try:
-            pack_rows += c.execute(
-                f"SELECT {', '.join(MSG_COLUMNS)} FROM [{tbl}]").fetchall()
-            pack_senders.update(dict(c.execute(
-                "SELECT rowid, user_name FROM Name2Id").fetchall()))
-        except sqlite3.Error:
-            pass
-        c.close()
+    # 每次重新解包，避免复用上次不同备份包残留的 merge_stage/payload
+    shutil.rmtree(stage / "payload", ignore_errors=True)
+    read_pack(pack, args.password, stage / "payload")
+    # 包内目标会话行（逐分片绑定各自的 Name2Id，防多分片 rowid 撞号串发送者）
+    src_si = MSG_COLUMNS.index("real_sender_id")
+    sid_i = MSG_COLUMNS.index("server_id")
+    pack_items = []
+    msg_dir = stage / "payload" / "message"
+    if msg_dir.is_dir():
+        for p in sorted(msg_dir.glob("message_*.db")):
+            if "restore" in p.name:
+                continue
+            c = sqlite3.connect(str(p))
+            try:
+                rows = c.execute(
+                    f"SELECT {', '.join(MSG_COLUMNS)} FROM [{tbl}]").fetchall()
+                shard_senders = dict(c.execute(
+                    "SELECT rowid, user_name FROM Name2Id").fetchall())
+                for row in rows:
+                    pack_items.append((row, shard_senders.get(row[src_si])))
+            except sqlite3.Error:
+                pass
+            finally:
+                c.close()
     live_sids = set()
     for rel, (p, _mt) in shards.items():
         c = sqlite3.connect(str(p))
         live_sids |= {r[0] for r in c.execute(
             f"SELECT server_id FROM [{tbl}]")}
         c.close()
-    todo = [r for r in pack_rows if r[MSG_COLUMNS.index("server_id")]
-            not in live_sids]
-    print(f"待合并 {len(todo)} 条（包 {len(pack_rows)} / 真库 {len(live_sids)}）")
+    todo = [(row, sender) for row, sender in pack_items
+            if row[sid_i] not in live_sids]
+    print(f"待合并 {len(todo)} 条（包 {len(pack_items)} / 真库 {len(live_sids)}）")
     if not todo:
         print("没有缺失，无事可做（幂等）")
         return
@@ -376,31 +400,23 @@ def cmd_merge(args):
     bdir = cold_backup(target, {"action": "merge", "chat": mask(args.chat),
                                 "rows": len(todo)})
 
-    # Name2Id 重映射准备：真库分片自身 Name2Id（读活跃分片明文）
-    plain_probe = shards[active_rel][0]
-
     def mutate(c, stats):
         # 目标分片的 Name2Id：username → rowid（缺则补）
         n2i = {u: rid for rid, u in c.execute(
             "SELECT rowid, user_name FROM Name2Id").fetchall()}
-        meta = dict(c.execute(
-            "SELECT user_name, is_session FROM Name2Id").fetchall())
-        src_si = MSG_COLUMNS.index("real_sender_id")
         dst_si = INSERT_COLS.index("real_sender_id")
-        sid_i = MSG_COLUMNS.index("server_id")
-        for row in todo:
+        for row, sender in todo:
             r = dict(zip(MSG_COLUMNS, row))
             if r["server_id"] in live_sids:
                 continue
             vals = [v for k, v in zip(MSG_COLUMNS, row) if k != "local_id"]
-            u = pack_senders.get(row[src_si])
-            if u and u not in n2i:
+            if sender and sender not in n2i:
                 cur = c.execute(
                     "INSERT INTO Name2Id(user_name, is_session) VALUES(?, ?)",
-                    (u, 0))
-                n2i[u] = cur.lastrowid
-            if u:
-                vals[dst_si] = n2i[u]
+                    (sender, 0))
+                n2i[sender] = cur.lastrowid
+            if sender:
+                vals[dst_si] = n2i[sender]
             c.execute(
                 f"INSERT INTO [{tbl}] ({colspec_join()}) VALUES ({qm(len(INSERT_COLS))})",
                 vals)
@@ -415,8 +431,9 @@ def cmd_merge(args):
         stats["merged"] = len(todo)
 
     rewrite_db(target, key, mutate)
-    print(f"✓ 合并完成 → {active_rel}；冷备 {bdir.name}（--rollback {bdir.name} 可还原）")
-    print("  打开微信 → 会话'用户131'查看被删的 text 是否回来；")
+    print(f"✓ 合并完成 → {active_rel}；冷备 {bdir.name}"
+          f"（rollback --stamp {bdir.name} 可还原）")
+    print(f"  打开微信 → 会话 {mask(args.chat)} 查看被删的 text 是否回来；")
     print("  重启微信看是否存活；发一条新消息触发同步再确认。")
 
 
@@ -430,15 +447,23 @@ def qm(n):
 
 def cmd_rollback(args):
     bdir = backup_root() / args.stamp
-    meta = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = bdir / "manifest.json"
+    if not manifest_path.is_file():
+        die(f"冷备 manifest 不存在: {manifest_path}")
+    meta = json.loads(manifest_path.read_text(encoding="utf-8"))
     target = Path(meta["original"])
     require_wechat_closed()
     dest = bdir / target.name
     if not dest.is_file():
         die(f"冷备文件缺失: {dest}")
+    expected_sha = meta.get("sha256")
+    if expected_sha:
+        actual_sha = sha256_file(dest)
+        if actual_sha != expected_sha:
+            die(f"冷备文件 SHA-256 校验失败（已拒写原库）: {dest}")
     shutil.copy2(dest, target)
     cleanup_sidecars(target)
-    print(f"✓ 已还原 {target.name} ← {bdir.name}（sha256 见 manifest）")
+    print(f"✓ 已还原 {target.name} ← {bdir.name}（sha256 校验通过）")
 
 
 def main():
@@ -456,6 +481,7 @@ def main():
     d.set_defaults(fn=cmd_delete)
     a = sub.add_parser("analyze")
     a.add_argument("--pack", required=True)
+    a.add_argument("--chat", required=True)
     a.add_argument("--password", required=True)
     a.set_defaults(fn=cmd_analyze)
     m = sub.add_parser("merge")

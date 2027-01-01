@@ -9,14 +9,16 @@
 （OpenStreetMap）那样偏移几百米。
 
 下载是尽力而为：离线/超时/失败都回退到纯文字卡 + 跳转链接（原有行为），
-首次失败后本进程内不再尝试（避免多会话导出时逐会话付超时），单次导出
-新下载的瓦片数有上限，防止位置消息密集的会话拖慢导出。
+失败后进入冷却窗口（_DISABLE_COOLDOWN，避免多会话导出时逐会话付超时），
+到点后放行一次探测；单次导出新下载的瓦片数有上限，防止位置消息密集的会话拖慢导出。
 """
 import base64
 import math
 import re
+import threading
 import time
 import urllib.request
+from collections import OrderedDict
 
 _ZOOM = 15
 _TIMEOUT = 4
@@ -26,8 +28,24 @@ _TILE_URL = ("https://wprd01.is.autonavi.com/appmaptile"
              "?lang=zh_cn&size=1&style=7&x={x}&y={y}&z={z}")
 _UA = "Mozilla/5.0 (SIWX HTML export; location thumbnail)"
 
-# (zoom, x, y) -> bytes | None（None = 下载失败，同样进缓存避免重试）
-_CACHE: dict = {}
+# 单瓦片最大读取字节与图像签名（高德瓦片是 PNG/JPEG；HTML/超大响应拒收）
+_MAX_TILE_BYTES = 512 * 1024
+_IMAGE_SIGS = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+)
+
+# (zoom, x, y) -> bytes：成功结果缓存（OrderedDict LRU + 容量上限，锁保护）。
+# 失败结果不写入 _CACHE（不再永久缓存 None），改用 _FAIL_CACHE 带 TTL 冷却：
+# 过期后可重试，避免一次瞬时抖动把该瓦片在本进程内永久判死。
+_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_FAIL_CACHE: "OrderedDict[str, float]" = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 512
+_FAIL_CACHE_MAX = 1024
+_FAIL_TTL = 300.0             # 秒：单瓦片失败冷却（到点可重试）
 # 熔断：首次下载异常后暂停尝试，但**带时效**而不是永久——一次抖动（CDN 限流、
 # 4s 超时）就把常驻 serve 进程后续所有导出的缩略图永久关掉，只有重启才恢复。
 _disabled_until = 0.0
@@ -41,8 +59,10 @@ def _is_disabled(now: float) -> bool:
 def reset():
     """清空缓存与熔断标记（测试、长驻进程、新导出任务启动时用）。"""
     global _disabled_until
-    _CACHE.clear()
-    _disabled_until = 0.0
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _FAIL_CACHE.clear()
+        _disabled_until = 0.0
 
 
 # 逐属性解析（与渲染器 xmlAttr 一致，不依赖 x/y 在 XML 里的先后顺序；
@@ -84,14 +104,26 @@ def used_from_message(msg: dict) -> set:
     return {tile_key(lat, lng)}
 
 
+def _valid_tile_image(data: bytes) -> bool:
+    return bool(data) and any(data.startswith(sig) for sig in _IMAGE_SIGS)
+
+
 def _fetch_tile(key: str) -> bytes | None:
-    z, x, y = key.split("/")
+    parts = str(key).split("/")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    z, x, y = parts
     req = urllib.request.Request(
         _TILE_URL.format(x=x, y=y, z=z),
         headers={"User-Agent": _UA})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as r:
-        data = r.read()
-    return data if data and len(data) > 100 else None
+        # 限制最大读取字节：读到上限+1 即判超限，防异常大响应吃内存
+        data = r.read(_MAX_TILE_BYTES + 1)
+    if not data or len(data) > _MAX_TILE_BYTES or len(data) <= 100:
+        return None
+    if not _valid_tile_image(data):
+        return None
+    return data
 
 
 def datauris(keys) -> dict:
@@ -100,27 +132,52 @@ def datauris(keys) -> dict:
     out: dict = {}
     fetched = 0
     for key in sorted(keys):
-        if key in _CACHE:
-            data = _CACHE[key]
-            if data:
-                out[key] = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        now = time.time()
+        with _CACHE_LOCK:
+            data = _CACHE.get(key)
+            if data is not None:
+                _CACHE.move_to_end(key)
+            fail_exp = _FAIL_CACHE.get(key)
+        if data is not None:
+            out[key] = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+            continue
+        if fail_exp is not None and now < fail_exp:
             continue
         # 熔断带时效：HTTPError（如限流 403）说明网络其实是通的，只暂停冷却期，
         # 到点后放行一次探测；命中就恢复，未命中就再进冷却。
-        if fetched >= _MAX_NEW_FETCH or _is_disabled(time.time()):
+        if fetched >= _MAX_NEW_FETCH or _is_disabled(now):
             continue
         fetched += 1
         try:
             data = _fetch_tile(key)
         except Exception as e:
             data = None
-            _disabled_until = time.time() + _DISABLE_COOLDOWN
+            now2 = time.time()
+            with _CACHE_LOCK:
+                _disabled_until = now2 + _DISABLE_COOLDOWN
+                _FAIL_CACHE[key] = now2 + _DISABLE_COOLDOWN
+                _FAIL_CACHE.move_to_end(key)
+                while len(_FAIL_CACHE) > _FAIL_CACHE_MAX:
+                    _FAIL_CACHE.popitem(last=False)
             try:
                 from siwx import logger
                 logger.warn("export", f"地图缩略图下载失败，{int(_DISABLE_COOLDOWN)} 秒内不再尝试: {e}")
             except Exception:
                 pass
-        _CACHE[key] = data
+        else:
+            with _CACHE_LOCK:
+                if data:
+                    _CACHE[key] = data
+                    _CACHE.move_to_end(key)
+                    while len(_CACHE) > _CACHE_MAX:
+                        _CACHE.popitem(last=False)
+                    _FAIL_CACHE.pop(key, None)
+                else:
+                    # 空结果按失败处理：带 TTL 冷却，绝不永久缓存 None
+                    _FAIL_CACHE[key] = time.time() + _FAIL_TTL
+                    _FAIL_CACHE.move_to_end(key)
+                    while len(_FAIL_CACHE) > _FAIL_CACHE_MAX:
+                        _FAIL_CACHE.popitem(last=False)
         if data:
             out[key] = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
     return out

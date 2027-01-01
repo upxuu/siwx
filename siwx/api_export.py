@@ -62,7 +62,7 @@ def templates():
 
 @bp.get("/download")
 def download():
-    """下载导出文件/zip。安全限制：仅允许 cwd/exports 目录内。"""
+    """下载导出文件/zip。安全限制：仅允许 paths.exports_root() 目录内。"""
     p = request.args.get("path", "")
     if not p:
         return jsonify({"error": "缺少 path"}), 400
@@ -99,16 +99,41 @@ def _open_in_file_manager(target: Path) -> None:
                           str(target.parent if target.is_file() else target)])
 
 
+def _launch_html_file(target: Path) -> None:
+    """用系统默认浏览器打开导出目录内的 HTML 文件（不经控制台同源渲染）。"""
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    elif sys.platform.startswith("win"):
+        os.startfile(str(target))
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
 @bp.post("/open")
 def open_dir():
-    """在文件资源管理器中打开导出目录/选中文件（仅限 exports 根内）。"""
-    data = request.get_json(silent=True) or {}
-    p = Path(data.get("path", ""))
+    """在文件资源管理器中打开导出目录/选中文件（仅限 exports 根内）。
+
+    传入 launch=True 且目标为 .html 文件时，交由系统默认浏览器直接打开预览，
+    避免把用户导出 HTML 挂到控制台同源下。"""
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    elif not isinstance(data, dict):
+        return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+    raw = data.get("path", "")
+    if not isinstance(raw, str):
+        return jsonify({"error": "path 必须为字符串"}), 400
+    p = Path(raw)
     root = _paths.exports_root().resolve()
     target = Path(p).resolve()
     if not target.is_relative_to(root) or not target.exists():
         _log.detailed("export", f"打开拒绝 path={p}")
         return jsonify({"error": "路径无效"}), 404
+    if data.get("launch"):
+        if not target.is_file() or target.suffix.lower() != ".html":
+            return jsonify({"error": "仅支持预览导出目录内的 HTML 文件"}), 400
+        _launch_html_file(target)
+        return jsonify({"opened": True, "launched": True})
     _open_in_file_manager(target)
     return jsonify({"opened": True})
 
@@ -131,8 +156,15 @@ def list_exports():
 @bp.post("/render")
 def render():
     """读取一个导出 JSON 的前 N 条消息（预览用）。"""
-    data = request.get_json(silent=True) or {}
-    p = Path(data.get("path", ""))
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    elif not isinstance(data, dict):
+        return jsonify({"error": "请求体必须是 JSON 对象"}), 400
+    raw_path = data.get("path", "")
+    if not isinstance(raw_path, str):
+        return jsonify({"error": "path 必须为字符串"}), 400
+    p = Path(raw_path)
     root = _paths.exports_root().resolve()
     target = (root / p).resolve() if not Path(p).is_absolute() else Path(p)
     try:
@@ -157,5 +189,6 @@ def render():
                             "preview": d.get("messages", [])[:20]})
         return jsonify({"error": "仅支持 JSON 预览"}), 400
     except Exception as e:
+        # 不回显原始异常文本（可能包含本机路径/解析细节），详情只进服务端日志
         _log.warn("export", f"预览失败 path={p}: {type(e).__name__}: {e}")
-        return jsonify({"error": str(e)}), 400
+        return jsonify({"error": "预览失败：无法读取或解析该导出文件"}), 400

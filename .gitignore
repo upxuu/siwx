@@ -34,3 +34,10 @@ siwx-issues-report.md
 node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# ZCode 会话元数据（本地，不入库）
+.zcode/
+
+# 工作区助手/测试缓存本地产物（不入库）
+.qoder-credits/
+.pytest_cache/

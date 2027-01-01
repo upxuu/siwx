@@ -10,15 +10,13 @@
  */
 (function () {
   const PAGES_BUILTIN = ['chat', 'sns', 'stats', 'export', 'backup', 'mcp', 'logs', 'settings'];
-  // 静态资源缓存戳（同时作为页面模块的 ?v=）。改了 ui/ 下的 js/css 就 +1，
-  // 并同步 siwx/ui/index.html 的 /common.js?v= 与 /app.js?v=（tests/test_version_sync.py 断言两者一致）。
-  const UI_VERSION = '2026120501';
+  // 静态资源缓存戳统一取 SX.uiVersion（定义在 common.js，改戳只动那一处）。
   // 免责声明条款版本：条款有实质更新时改此值，控制台会要求重新确认
   const DISCLAIMER_VERSION = '20261205';
 
   let pluginPages = [];            // 服务端已按显示条件过滤
   let current = null;              // { name, mod }
-  let loadedCss = {};
+  const cssPromises = {};          // href → Promise（样式加载完成/失败后 resolve）
 
   /** 全部可用页面名（内置 + 插件） */
   function allPages() {
@@ -34,14 +32,22 @@
     return 'chat';
   }
 
+  /** 注入页面样式并返回缓存 Promise；navigate() 会 await 它再切 DOM，消灭首次切页 FOUC */
   function ensureCss(href) {
-    const key = `${href}?v=${UI_VERSION}`;
-    if (loadedCss[key]) return;
-    loadedCss[key] = true;
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = key;
-    document.head.appendChild(link);
+    const key = `${href}?v=${SX.uiVersion}`;
+    if (cssPromises[key]) return cssPromises[key];
+    cssPromises[key] = new Promise(resolve => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = key;
+      let done = false;
+      const finish = () => { if (done) return; done = true; resolve(); };
+      link.addEventListener('load', finish, { once: true });
+      link.addEventListener('error', finish, { once: true });
+      document.head.appendChild(link);
+      setTimeout(finish, 4000);              // 兜底：样式 404/超时不阻塞切页
+    });
+    return cssPromises[key];
   }
 
   /* ── 全局账号状态 ───────────────────────────────────────────
@@ -68,8 +74,9 @@
       img.hidden = true;
       return;
     }
-    nameEl.textContent = cleanWxid(account);
-    wxidEl.textContent = account;
+    const clean = cleanWxid(account);
+    nameEl.textContent = clean;
+    wxidEl.textContent = (clean && clean !== account) ? account : '';
     initialEl.textContent = (cleanWxid(account) || '?').slice(0, 1).toUpperCase();
     img.hidden = true;             // 先藏，加载成功再显示（避免破图闪烁）
     img.onload = () => { img.hidden = false; };
@@ -94,7 +101,7 @@
         '<div class="acc-foot"><button type="button" data-acc-add>去添加账号</button></div>';
     } else {
       pop.innerHTML = '<div class="acc-pop-head">切换微信号</div>' + accounts.map(a => `
-        <div class="acc-item ${a.wxid === account ? 'on' : ''}" data-acc="${SX.esc(a.wxid)}" role="option" tabindex="0" aria-selected="${a.wxid === account}">
+        <div class="acc-item ${a.wxid === account ? 'on' : ''}" data-acc="${SX.esc(a.wxid)}" role="option" tabindex="-1" aria-selected="${a.wxid === account}">
           ${accPopAva(a.wxid, (cleanWxid(a.wxid) || '?').slice(0, 1).toUpperCase())}
           <span class="acc-meta"><b>${SX.esc(cleanWxid(a.wxid))}</b><span>${SX.esc(a.wxid)}</span></span>
         </div>`).join('') +
@@ -106,7 +113,7 @@
       img.onerror = () => { img.remove(); };
     });
     pop.querySelectorAll('[data-acc]').forEach(n => {
-      const pick = () => { closeAccPop(); SX.setAccount(n.dataset.acc); };
+      const pick = () => { closeAccPop(true); SX.setAccount(n.dataset.acc); };
       n.addEventListener('click', pick);
       // 补键盘激活：role=option 但无 tabindex/键盘处理时选项根本不可达
       n.addEventListener('keydown', e => {
@@ -114,8 +121,42 @@
       });
     });
     pop.querySelectorAll('[data-acc-add]').forEach(n => {
-      n.addEventListener('click', () => { closeAccPop(); openOnboarding('add'); });
+      n.addEventListener('click', () => { closeAccPop(true); openOnboarding('add'); });
     });
+  }
+
+  function accPopItems(pop) {
+    return Array.from(pop.querySelectorAll('.acc-item, [data-acc-add]'));
+  }
+
+  function focusAccPopItem(pop, target) {
+    const list = accPopItems(pop);
+    list.forEach(n => { n.tabIndex = n === target ? 0 : -1; });
+    if (target && typeof target.focus === 'function') target.focus();
+  }
+
+  function placeAccPop(pop, card) {
+    const r = card.getBoundingClientRect();
+    const collapsed = document.documentElement.dataset.side === 'collapsed' && window.innerWidth > 900;
+    const popW = Math.min(248, window.innerWidth - 16);
+    pop.style.position = 'fixed';
+    pop.style.width = `${popW}px`;
+    pop.style.right = 'auto';
+    if (window.innerWidth <= 900) {
+      pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - popW - 8))}px`;
+      pop.style.top = `${Math.min(r.bottom + 6, window.innerHeight - 160)}px`;
+      pop.style.bottom = 'auto';
+    } else if (collapsed) {
+      // 折叠态：浮在窄轨右侧，底部对齐账号头像
+      pop.style.left = `${Math.round(r.right + 10)}px`;
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.max(12, Math.round(window.innerHeight - r.bottom))}px`;
+    } else {
+      // 展开态：从底部账号卡向上弹出，贴合侧栏内边距
+      pop.style.left = `${Math.max(8, Math.round(r.left))}px`;
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.max(12, Math.round(window.innerHeight - r.top + 8))}px`;
+    }
   }
 
   function openAccPop() {
@@ -124,24 +165,49 @@
     if (!pop || !card) return;
     renderAccPop();
     pop.hidden = false;
+    placeAccPop(pop, card);
     card.setAttribute('aria-expanded', 'true');
+    const initial = pop.querySelector('.acc-item.on') || accPopItems(pop)[0];
+    focusAccPopItem(pop, initial);
     const onDocDown = (ev) => {
-      if (!pop.contains(ev.target) && !card.contains(ev.target)) closeAccPop();
+      if (!pop.contains(ev.target) && !card.contains(ev.target)) closeAccPop(false);
     };
-    const onKey = (ev) => { if (ev.key === 'Escape') { closeAccPop(); ev.preventDefault(); } };
-    pop._close = () => {
+    const onKey = (ev) => {
+      if (!pop.contains(ev.target) && ev.target !== card) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeAccPop(true);
+        return;
+      }
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Home' && ev.key !== 'End') return;
+      const list = accPopItems(pop);
+      if (!list.length) return;
+      ev.preventDefault();
+      const cur = list.indexOf(document.activeElement);
+      let next;
+      if (ev.key === 'Home') next = 0;
+      else if (ev.key === 'End') next = list.length - 1;
+      else if (ev.key === 'ArrowDown') next = cur < 0 ? 0 : (cur + 1) % list.length;
+      else next = cur < 0 ? list.length - 1 : (cur - 1 + list.length) % list.length;
+      focusAccPopItem(pop, list[next]);
+    };
+    document.addEventListener('pointerdown', onDocDown, true);
+    document.addEventListener('keydown', onKey, true);
+    pop._keyHandler = onKey;
+    pop._close = (restoreFocus) => {
       pop.hidden = true;
       card.setAttribute('aria-expanded', 'false');
       document.removeEventListener('pointerdown', onDocDown, true);
       document.removeEventListener('keydown', onKey, true);
       pop._close = null;
+      pop._keyHandler = null;
+      if (restoreFocus && typeof card.focus === 'function') card.focus();
     };
-    document.addEventListener('pointerdown', onDocDown, true);
-    document.addEventListener('keydown', onKey, true);
   }
-  function closeAccPop() {
+  function closeAccPop(restoreFocus) {
     const pop = document.getElementById('acc-pop');
-    if (pop && pop._close) pop._close();
+    if (pop && pop._close) pop._close(restoreFocus);
   }
 
   async function loadAccounts() {
@@ -206,8 +272,14 @@
     });
   }
 
-  function currentPageName() {
+  /** 当前 hash 去掉 #/ 后的完整片段（可能带子路由，如 settings/backup） */
+  function currentRoute() {
     return (location.hash || '').replace(/^#\/?/, '');
+  }
+
+  /** 当前页面名：只取首段，子路由（#/settings/<section>）不影响页面归属 */
+  function currentPageName() {
+    return currentRoute().split(/[/?]/)[0];
   }
 
   /** 用户开了「减少动态效果」时全部动画降级为直接切换 */
@@ -217,13 +289,29 @@
 
   let navSeq = 0;                  // 路由代数守卫：快速连点菜单时旧导航作废
 
-  async function navigate() {
+  /** 路由切换时关闭页内大图灯箱，避免旧页面的原生 modal 残留 */
+  function closeImageLightbox() {
+    const dlg = document.getElementById('sx-img-lightbox');
+    if (dlg && dlg.open) {
+      try { dlg.close(''); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  async function navigate(opts) {
     if (overlayOpen) return;                 // 免责声明弹层打开期间冻结导航
+    const force = !!(opts && opts.force);
     const seq = ++navSeq;
     let name = currentPageName();
     if (!allPages().includes(name)) {
       name = defaultRoute();
       if (location.hash !== `#/${name}`) { location.hash = `#/${name}`; return; }
+    }
+    if (!force && current && current.name === name) {
+      // 同页子路由（如 #/settings/<section>）：只同步高亮与标题，
+      // 不重取模板/重跑 init；页面模块自己监听 hashchange 切换分区
+      markMenu(name);
+      syncTitle(name);
+      return;
     }
     markMenu(name);
     syncTitle(name);
@@ -233,18 +321,32 @@
     // 取页期间旧内容还在，塞入瞬间白屏——这是「切页生硬」的来源之一
     let html;
     try {
-      const res = await fetch(base.html);
+      const res = await fetch(`${base.html}?v=${SX.uiVersion}`);
       if (!res.ok) throw new Error(`页面加载失败 (${res.status})`);
       html = await res.text();
     } catch (e) {
       if (seq !== navSeq) return;
-      view.innerHTML = `<div class="card"><h2>页面加载失败</h2><p class="dim">${e.message}</p></div>`;
+      view.innerHTML = `<div class="card"><h2>页面加载失败</h2><p class="dim">${SX.esc(e.message || '未知错误')}</p>` +
+        '<div style="margin-top:14px;display:flex;gap:8px"><button class="btn btn-primary" type="button" id="v-retry">重新加载</button>' +
+        '<a class="btn" href="#/chat">返回聊天查看</a></div></div>';
+      view.querySelector('#v-retry')?.addEventListener('click', () => navigate({ force: true }));
       return;
     }
     if (seq !== navSeq) return;              // 取页期间用户又点了别的页面
-    ensureCss(base.css);
+    const cssHrefs = [];
+    if (name === 'chat' || name === 'export' || name === 'mcp' || name === 'backup') {
+      cssHrefs.push('/pages/shared.css');
+    }
+    if (name === 'backup') cssHrefs.push('/pages/export.css');
+    cssHrefs.push(base.css);
+    // 等样式表加载完成再切 DOM：首次切页不会先闪一帧无样式内容
+    for (const href of cssHrefs) {
+      await ensureCss(href);
+    }
+    if (seq !== navSeq) return;
     const doSwap = () => {
       if (seq !== navSeq) return;            // 视图过渡期间又发起了新导航
+      closeImageLightbox();
       if (current && current.mod && current.mod.destroy) {
         try { current.mod.destroy(); } catch (e) { /* 忽略 */ }
       }
@@ -271,13 +373,16 @@
     }
     if (seq !== navSeq) return;
     try {
-      const mod = await import(`${base.js}?v=${Date.now()}`);
+      const mod = await import(`${base.js}?v=${SX.uiVersion}`);
       if (seq !== navSeq) return;            // 模块加载期间导航已切换
       current = { name, mod };
-      if (mod.init) await mod.init(view);
+      if (mod.init) await mod.init(view, { token: seq });
     } catch (e) {
+      if (seq !== navSeq) return;            // 已切到新页面：旧导航的错误不弹到新视图
       view.insertAdjacentHTML('beforeend',
-        `<div class="card"><h2>页面脚本错误</h2><p class="dim">${e.message}</p></div>`);
+        `<div class="card"><h2>页面脚本错误</h2><p class="dim">${SX.esc(e.message || '未知错误')}</p>` +
+        '<div style="margin-top:14px"><button class="btn btn-primary" type="button" id="v-retry-mod">重新加载</button></div></div>');
+      view.querySelector('#v-retry-mod')?.addEventListener('click', () => navigate({ force: true }));
     }
   }
 
@@ -289,7 +394,7 @@
    * POST /api/run、一次确认弹两个框、设置页出现两个下拉。
    */
   async function reloadPage() {
-    return navigate();
+    return navigate({ force: true });
   }
 
   /* ── 插件菜单注入（平级追加在内置之后）──────────────────────── */
@@ -304,7 +409,8 @@
       if (p.group) a.dataset.group = p.group;
       const ico = document.createElement('span');
       ico.className = 'ico';
-      ico.textContent = p.icon || '🧩';
+      if (p.icon) ico.textContent = p.icon;
+      else ico.innerHTML = SX.icon('puzzle', 15);
       const label = document.createElement('span');
       label.textContent = p.title || p.id;
       a.append(ico, label);
@@ -314,6 +420,7 @@
         b.textContent = p.badge;
         a.appendChild(b);
       }
+      a.title = p.tip || p.title || p.id;
       if (p.tip) a.title = p.tip;
       menu.appendChild(a);
     });
@@ -333,22 +440,65 @@
     if (findPage(currentPageName())) navigate();
   }
 
+  /* ── 局域网暴露横幅（审计 A3）────────────────────────────────
+   * --trust-lan 启动时 /api/status 返回 exposed=true：API 含明文聊天读取
+   * 且无访问凭证，局域网内任何设备都可达。顶部常驻横幅提示，带关闭按钮；
+   * 关闭状态不持久化——每次启动重现，保证暴露态始终被看见。 */
+  let exposedBannerDismissed = false;
+
+  function updateExposedBanner(exposed) {
+    const old = document.getElementById('exposed-banner');
+    if (!exposed || exposedBannerDismissed) {
+      if (old) old.remove();
+      return;
+    }
+    if (old) return;                         // 已在展示，不重复插
+    const bar = document.createElement('div');
+    bar.id = 'exposed-banner';
+    bar.className = 'exposed-banner';
+    bar.setAttribute('role', 'alert');
+    const text = document.createElement('span');
+    text.className = 'exposed-banner-text';
+    text.innerHTML = `${SX.icon('warn', 14)} 当前对局域网开放（--trust-lan）：API 含明文聊天读取，且无访问凭证`;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'exposed-banner-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', '关闭局域网暴露提示');
+    close.addEventListener('click', () => {
+      exposedBannerDismissed = true;         // 仅本轮会话：不写 localStorage，重启重现
+      bar.remove();
+    });
+    bar.append(text, close);
+    document.body.insertBefore(bar, document.body.firstChild);
+  }
+
   /* 侧栏微信状态 */
+  let statusInFlight = false;
   async function sideStatus() {
-    if (document.hidden) return;             // 后台标签页暂停轮询
+    if (document.hidden || statusInFlight) return;   // 后台标签页暂停轮询；防重叠请求
+    statusInFlight = true;
     try {
       const s = await (await fetch('/api/status')).json();
-      document.getElementById('side-wx').textContent =
-        s.wechat_running ? `微信运行中 · ${s.pids.length} 进程` : '微信未运行';
+      const wx = document.getElementById('side-wx');
+      if (wx) {
+        wx.textContent = s.wechat_running ? `微信运行中 · ${s.pids.length} 进程` : '微信未运行';
+        wx.title = wx.textContent;
+      }
+      updateExposedBanner(!!s.exposed);      // 审计 A3：复用同一轮询驱动暴露横幅
     } catch (e) {
-      document.getElementById('side-wx').textContent = '后端离线';
+      const wx = document.getElementById('side-wx');
+      if (wx) { wx.textContent = '后端离线'; wx.title = wx.textContent; }
+    } finally {
+      statusInFlight = false;
     }
   }
 
-  /* ── 侧栏任务指示（审计 §4.1：全局任务槽只有一个，壳层却不显示）──
+  /* ── 侧栏任务指示（全局任务槽状态展示）──
    * 只读展示：与 sideStatus 共用 5s 轮询，GET /api/job 显示运行中任务的
-   * 类型与进度；点「查看」跳到对应页面（导出/补生成 → 导出页）。本模块
-   * 不写任何页面状态、不发起任何写请求，与 export.js 的任务恢复逻辑互不
+   * 类型与进度；点「查看」跳到对应发起页（导出/补生成 → 导出页，
+   * 朋友圈导出 → 朋友圈，同步 → 聊天页，提取/解密 → 设置页）。本模块
+   * 不写任何页面状态、不发起任何写请求，与各页任务恢复逻辑互不
    * 抢状态；任务结束只在亲眼观察到 running→结束 的那一拍短暂显示终态，
    * 页面刚打开时服务端残留的历史 done 不回放。 */
   const JOB_MODE_LABELS = {
@@ -356,10 +506,16 @@
     export: '导出', convert: '补生成', sns_export: '朋友圈导出',
   };
   // 「查看」跳转目标：对齐各 mode 的发起页；未登记的一律去导出页
-  const JOB_MODE_PAGE = { export: 'export', convert: 'export', sync: 'chat', sns_export: 'sns' };
+  const JOB_MODE_PAGE = {
+    keys: 'settings', decrypt: 'settings', auto: 'settings',
+    export: 'export', convert: 'export', sync: 'chat', sns_export: 'sns',
+  };
   let jobWasRunning = false;
   let jobLastMode = '';
   let jobDoneTimer = null;
+  let activeJobPolls = 0;
+  let jobInFlight = false;
+  let jobRenderSig = '';           // 当前侧栏任务条状态签名：未变化不重建 DOM（保呼吸点动画）
 
   function jobLabel(mode) { return JOB_MODE_LABELS[mode] || mode || '任务'; }
 
@@ -381,27 +537,23 @@
     return btn;
   }
 
-  async function sideJob() {
-    if (document.hidden) return;             // 后台标签页暂停轮询（与 sideStatus 一致）
+  function renderSideJob(j) {
     const btn = ensureSideJob();
-    if (!btn.isConnected) return;            // 侧栏尚未挂载
-    let j;
-    try {
-      j = await (await fetch('/api/job')).json();
-    } catch (e) {
-      btn.hidden = true;                     // 后端离线：sideStatus 已有提示，不留过期指示
-      return;
-    }
+    if (!btn.isConnected || !j) return;
     if (j.running) {
       jobWasRunning = true;
       jobLastMode = j.mode || '';
       clearTimeout(jobDoneTimer);
       const pct = j.progress && Number(j.progress.pct) > 0 ? ` · ${j.progress.pct}%` : '';
-      btn.className = 'side-job';
-      btn.innerHTML = '<span class="dot run"></span>' +
-        `<span class="side-job-label">${SX.esc(jobLabel(j.mode))}${pct} · 运行中</span>` +
-        '<span class="side-job-go">查看</span>';
+      const sig = `run\u0000${j.mode || ''}\u0000${pct}`;
       btn.hidden = false;
+      if (jobRenderSig !== sig) {
+        jobRenderSig = sig;
+        btn.className = 'side-job';
+        btn.innerHTML = '<span class="dot run"></span>' +
+          `<span class="side-job-label">${SX.esc(jobLabel(j.mode))}${pct} · 运行中</span>` +
+          '<span class="side-job-go">查看</span>';
+      }
       return;
     }
     if (!jobWasRunning) return;              // 未见运行中的空闲拍（含历史 done）：不打扰
@@ -410,19 +562,101 @@
     const ok = !!j.ok && !j.error && !cancelled;
     const cls = ok ? 'ok' : (cancelled ? 'warn' : 'err');
     const suffix = ok ? ' · 已完成' : (cancelled ? ' · 已取消' : ' · 已失败');
-    btn.className = 'side-job' + (ok ? ' done' : (cancelled ? ' cancel' : ' fail'));
-    btn.innerHTML = `<span class="dot ${cls}"></span>` +
-      `<span class="side-job-label">${SX.esc(jobLabel(jobLastMode))}${suffix}</span>`;
-    btn.hidden = false;
+    const sig = `done\u0000${ok ? 'ok' : (cancelled ? 'cancel' : 'fail')}\u0000${jobLastMode}`;
     clearTimeout(jobDoneTimer);
-    jobDoneTimer = setTimeout(() => { btn.hidden = true; }, 6000);
+    if (btn.hidden || jobRenderSig !== sig) {
+      jobRenderSig = sig;
+      btn.className = 'side-job' + (ok ? ' done' : (cancelled ? ' cancel' : ' fail'));
+      btn.innerHTML = `<span class="dot ${cls}"></span>` +
+        `<span class="side-job-label">${SX.esc(jobLabel(jobLastMode))}${suffix}</span>`;
+      btn.hidden = false;
+    }
+    jobDoneTimer = setTimeout(() => { btn.hidden = true; jobRenderSig = ''; }, 6000);
   }
 
-  function initTheme() {
-    const saved = localStorage.getItem('siwx-theme');
-    if (saved === 'dark' || (!saved && matchMedia('(prefers-color-scheme: dark)').matches)) {
-      document.documentElement.dataset.theme = 'dark';
+  window.__sxSideJob = {
+    beginPoll() { activeJobPolls++; },
+    endPoll() { activeJobPolls = Math.max(0, activeJobPolls - 1); },
+    feed(j) { renderSideJob(j); },
+  };
+
+  async function sideJob() {
+    if (document.hidden || activeJobPolls > 0 || jobInFlight) return;  // 后台标签页 / 页面轮询活跃 / 防重叠
+    const btn = ensureSideJob();
+    if (!btn.isConnected) return;            // 侧栏尚未挂载
+    jobInFlight = true;
+    let j;
+    try {
+      j = await (await fetch('/api/job')).json();
+    } catch (e) {
+      if (btn.isConnected) btn.hidden = true; // 后端离线：sideStatus 已有提示，不留过期指示
+      jobRenderSig = '';
+      return;
+    } finally {
+      jobInFlight = false;
     }
+    renderSideJob(j);
+  }
+
+  const THEME_MEDIA = window.matchMedia ? matchMedia('(prefers-color-scheme: dark)') : null;
+  function getThemePreference() {
+    try {
+      const s = localStorage.getItem('siwx-theme');
+      return (s === 'light' || s === 'dark') ? s : 'system';
+    } catch (e) { return 'system'; }
+  }
+  function applyTheme(pref) {
+    const mode = pref === 'light' || pref === 'dark' ? pref : 'system';
+    const eff = mode === 'system' ? (THEME_MEDIA && THEME_MEDIA.matches ? 'dark' : 'light') : mode;
+    document.documentElement.dataset.theme = eff;
+    const mc = document.querySelector('meta[name="color-scheme"]');
+    if (mc) mc.content = mode === 'system' ? 'light dark' : mode;
+    const tc = document.querySelector('meta[name="theme-color"]');
+    if (tc) tc.content = eff === 'dark' ? '#111310' : '#fafaf8';
+    return { mode, eff };
+  }
+  function initTheme() {
+    applyTheme(getThemePreference());
+  }
+
+  /* ── 侧栏折叠（按钮 + Ctrl/Cmd+B + localStorage 持久化）──────────
+   * 折叠态由 html[data-side="collapsed"] 驱动（index.html 首帧内联脚本
+   * 已提前还原，避免闪烁）；CSS 变量 --side-w / --side-w-collapsed 控制宽度。
+   * 折叠态隐藏文字但保留 title/tooltip 与可访问名称。 */
+  const SIDE_COLLAPSED_KEY = 'siwx-side-collapsed';
+  function isSideCollapsed() {
+    return document.documentElement.dataset.side === 'collapsed';
+  }
+  function setSideCollapsed(on, persist = true) {
+    const collapsed = !!on;
+    document.documentElement.dataset.side = collapsed ? 'collapsed' : '';
+    if (persist) {
+      try { localStorage.setItem(SIDE_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch (e) { /* 忽略 */ }
+    }
+    const btn = document.getElementById('side-toggle');
+    if (btn) {
+      btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      const tip = collapsed ? '展开侧栏 (Ctrl+B)' : '折叠侧栏 (Ctrl+B)';
+      btn.title = tip;
+      btn.setAttribute('aria-label', collapsed ? '展开侧栏' : '折叠侧栏');
+    }
+    document.dispatchEvent(new CustomEvent('sx:sidebar', { detail: { collapsed } }));
+    return collapsed;
+  }
+  function toggleSidebar() {
+    return setSideCollapsed(!isSideCollapsed());
+  }
+  window.__sxSidebar = {
+    toggle: toggleSidebar,
+    set: setSideCollapsed,
+    collapsed: isSideCollapsed,
+  };
+  function initSideCollapsed() {
+    let saved = false;
+    try { saved = localStorage.getItem(SIDE_COLLAPSED_KEY) === '1'; } catch (e) { /* 忽略 */ }
+    setSideCollapsed(saved || isSideCollapsed(), false);
+    const toggle = document.getElementById('side-toggle');
+    if (toggle) toggle.addEventListener('click', () => toggleSidebar());
   }
 
   /* ── 首启引导向导（onboarding.js）────────────────────────
@@ -439,13 +673,16 @@
     if (mode === 'add' && !done && !skipped) mode = 'first';   // 未配置完不允许跳过完整向导
     if (mode === 'first' && skipped) mode = 'add';             // 跳过过引导：不再进不可关闭的完整向导
     overlayOpen = true;
+    const prevFocus = document.activeElement;
     (async () => {
       try {
-        if (!onboardingMod) onboardingMod = await import(`/onboarding.js?v=${UI_VERSION}`);
+        if (!onboardingMod) onboardingMod = await import(`/onboarding.js?v=${SX.uiVersion}`);
         onboardingMod.open({
           mode,
           completable: !done,              // 跳过后续跑：完成提取即视为完成配置
-          disclaimerVersion: DISCLAIMER_VERSION,
+          disclaimerVersion: effectiveLegalVersion(),
+          localDisclaimerVersion: DISCLAIMER_VERSION,
+          getDisclaimerVersion: effectiveLegalVersion,
           closable: done || skipped,
           onClose: async (res) => {
             overlayOpen = false;
@@ -454,26 +691,31 @@
             }
             updateSetupHint();
             if (res && res.finished) {
+              if (SX.invalidateSessions) SX.invalidateSessions();
               await loadAccounts();
               if (res.account && accounts.some(a => a.wxid === res.account)) {
                 setAccount(res.account, { reload: false });
               }
               if (currentPageName() !== 'chat') location.hash = '#/chat';
-              else navigate();
+              else await navigate({ force: true });
+              restoreFocus(prevFocus);
               // 本次向导真正完成了配置（first 完整向导 / 跳过后的续跑）：
               // 首次进入主界面放一轮分步导览（看过或跳过即不再自动弹）
               if (!done && !tourDone()) maybeStartTour(true);
             } else {
-              navigate();          // 关闭向导后刷新当前页（账号列表可能已变化）
+              await navigate({ force: true });   // 关闭向导后刷新当前页（账号列表可能已变化）
+              restoreFocus(prevFocus);
             }
           },
         });
+        decorateOnboardingDialog();
       } catch (e) {
         overlayOpen = false;
         const view = document.getElementById('view');
         if (view) {
           view.innerHTML = `<div class="card"><h2>引导向导加载失败</h2><p class="dim">${SX.esc(String(e))}</p></div>`;
         }
+        restoreFocus(prevFocus);
       }
     })();
   }
@@ -498,7 +740,7 @@
       btn.id = 'side-setup-hint';
       btn.className = 'setup-hint';
       btn.hidden = true;
-      btn.innerHTML = '<span class="dot warn"></span><span><b>引导未完成</b>，点击继续配置</span>';
+      btn.innerHTML = '<span class="dot warn"></span><span>向导未完成 · 继续</span>';
       btn.addEventListener('click', () => {
         if (overlayOpen) return;
         if (!disclaimerAcked()) { openDisclaimer('gate'); return; }  // 条款先行：跳过不豁免门禁
@@ -517,6 +759,42 @@
     if (!shell) return;
     if (on) shell.setAttribute('inert', '');
     else shell.removeAttribute('inert');
+  }
+
+  /** 归还焦点：优先回到打开遮罩前的焦点元素，否则落回主视图 */
+  function restoreFocus(el) {
+    if (el && el.isConnected && el !== document.body && typeof el.focus === 'function') {
+      try { el.focus({ preventScroll: true }); return; } catch (e) { /* 忽略 */ }
+    }
+    const view = document.getElementById('view');
+    if (view && typeof view.focus === 'function') {
+      try { view.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /** 向导遮罩由 onboarding.js 创建（不在本文件改动范围内）：这里补
+   *  role=dialog / aria-modal / aria-labelledby 与初始焦点进入。 */
+  function decorateOnboardingDialog() {
+    const ov = document.querySelector('.ob-overlay');
+    if (!ov) return;
+    ov.setAttribute('role', 'dialog');
+    ov.setAttribute('aria-modal', 'true');
+    const cardEl = ov.querySelector('.ob-card');
+    if (!cardEl) {
+      ov.setAttribute('aria-label', '配置向导');
+      return;
+    }
+    let titleEl = document.getElementById('ob-dialog-title');
+    if (!titleEl) {
+      titleEl = document.createElement('h2');
+      titleEl.id = 'ob-dialog-title';
+      titleEl.className = 'sr-only';
+      titleEl.textContent = '配置向导';
+      cardEl.prepend(titleEl);
+    }
+    ov.setAttribute('aria-labelledby', 'ob-dialog-title');
+    if (!cardEl.hasAttribute('tabindex')) cardEl.setAttribute('tabindex', '-1');
+    try { cardEl.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
   }
 
   /* ── 免责声明弹层 ─────────────────────────────────────────
@@ -541,14 +819,20 @@
   async function openDisclaimer(mode) {   // 'gate' 需确认 | 'review' 重读
     if (overlayOpen) return;
     overlayOpen = true;
+    const prevFocus = document.activeElement;
     const ov = document.createElement('div');
     ov.className = 'disc-overlay';
     const card = document.createElement('div');
     card.className = 'disc-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-labelledby', 'disc-title');
+    card.setAttribute('tabindex', '-1');
 
     const head = document.createElement('div');
     head.className = 'disc-head';
     const h2 = document.createElement('h2');
+    h2.id = 'disc-title';
     h2.textContent = '免责声明 · 法律声明';
     const ver = document.createElement('span');
     ver.className = 'hint';
@@ -568,6 +852,23 @@
 
     const actions = document.createElement('div');
     actions.className = 'disc-actions';
+    const onDiscKey = (ev) => {
+      if (mode !== 'gate' && ev.key === 'Escape') {
+        ev.preventDefault();
+        closeDisclaimer();
+      }
+    };
+    if (mode !== 'gate') {
+      document.addEventListener('keydown', onDiscKey, true);
+      ov.addEventListener('click', (ev) => { if (ev.target === ov) closeDisclaimer(); });
+    }
+    const closeDisclaimer = () => {
+      document.removeEventListener('keydown', onDiscKey, true);
+      ov.remove();
+      overlayOpen = false;
+      shellInert(false);
+      restoreFocus(prevFocus);
+    };
     let accept = null;
     if (mode === 'gate') {
       const decline = document.createElement('button');
@@ -576,7 +877,7 @@
       decline.addEventListener('click', () => {
         window.close();                       // 仅对脚本打开的窗口有效
         actions.style.display = 'none';
-        body.innerHTML = '';
+        body.replaceChildren();
         body.insertAdjacentHTML('beforeend',
           '<div class="card"><h2>你未同意免责声明</h2>' +
           '<p class="dim">已停止提供服务，请关闭本页并删除本工具。若为误点，可返回重新阅读。</p></div>');
@@ -597,9 +898,7 @@
       accept.addEventListener('click', () => {
         localStorage.setItem('siwx-disclaimer-ack', effectiveLegalVersion());
         localStorage.setItem('siwx-disclaimer-ack-ts', String(Date.now()));  // 前端留痕：确认时间戳
-        ov.remove();
-        overlayOpen = false;
-        shellInert(false);
+        closeDisclaimer();
         navigate();
       });
       actions.append(decline, accept);
@@ -607,7 +906,7 @@
       const close = document.createElement('button');
       close.className = 'btn btn-primary';
       close.textContent = '关闭';
-      close.addEventListener('click', () => { ov.remove(); overlayOpen = false; shellInert(false); });
+      close.addEventListener('click', closeDisclaimer);
       actions.append(close);
     }
 
@@ -615,6 +914,7 @@
     ov.appendChild(card);
     document.body.appendChild(ov);
     shellInert(true);                         // 弹层打开期间壳层不可聚焦/不可交互
+    try { card.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
 
     /* 全文加载（初始 + 重试共用）；gate 模式下加载失败保持「同意」禁用，
        条款一字未显示不得完成法律确认。 */
@@ -624,7 +924,7 @@
       // 远端版本已下发过 → 读后端净化后的最新文本；否则用内置页面片段
       const sources = [
         ...(remote ? [`/api/legal/text?v=${encodeURIComponent(remote)}`] : []),
-        `/pages/disclaimer.html?v=${UI_VERSION}`,
+        `/pages/disclaimer.html?v=${SX.uiVersion}`,
       ];
       let lastErr = null;
       for (const url of sources) {
@@ -638,7 +938,7 @@
           lastErr = e;
         }
       }
-      body.innerHTML = '';
+      body.replaceChildren();
       body.insertAdjacentHTML('beforeend',
         '<div class="card"><h2>免责声明加载失败</h2>' +
         `<p class="dim">${SX.esc(String(lastErr))}</p>` +
@@ -654,9 +954,9 @@
     loadBody();
   }
 
-  /* ── 首进导览（分步遮罩，壳层组件；审计 §2.5：核心用法链零覆盖）──
+  /* ── 首进导览（分步遮罩，壳层组件）──
    * 半透明遮罩挖孔高亮目标元素 + 说明气泡；每步「下一步 / 跳过」，Esc 退出。
-   * 看完或跳过都写 siwx-tour-done：自动播放只出现一次；侧栏常驻
+   * 看完或跳过都写 siwx-tour-done：自动播放只出现一次；「设置 → 常用」中的
    * 「使用导览」入口对所有人（含跳过过引导的用户与老用户）可重看。
    * 目标元素不在当前页（如导出页的开始按钮）时先导航过去等它出现；等不到
    * 就退化高亮侧栏对应菜单项，再不行气泡居中——导览绝不因元素变动报错卡死。 */
@@ -664,18 +964,18 @@
   const TOUR_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.3a2.5 2.5 0 1 1 3.9 2.1c-.8.5-1.4 1-1.4 1.9"/><path d="M12 17h.01"/></svg>';
 
   const TOUR_STEPS = [
-    { sel: '#menu', title: '侧栏导航：各页各管一摊',
-      text: '聊天查看浏览记录、朋友圈看动态、统计看数据、导出拿文件、日志排障、设置调选项——点菜单随时切换。' },
+    { sel: '#menu', title: '侧栏导航',
+      text: '聊天查看、朋友圈、统计、导出、日志与设置分区清晰，点击即可切换。' },
     { sel: '#e-run', page: 'export', fb: '#menu a[data-page="export"]',
       title: '导出三步',
-      text: '进入「导出」页：勾选要导出的会话 → 选格式与打包方式 → 点绿色「开始导出」按钮（进页后高亮的那个）。' },
+      text: '在「导出」页勾选会话，选择格式与打包方式，点击「开始导出」即可生成文件。' },
     { sel: '#e-result', page: 'export', fb: '#menu a[data-page="export"]',
       title: '完成后拿文件',
-      text: '导出完成后，运行日志卡底部的结果区会出现「📂 打开目录」按钮，点它直接打开导出文件夹。' },
-    { sel: '#side-wx', fb: '#side-foot', title: '任务与状态',
-      text: '这里显示微信连接状态；导出、同步等任务运行时，上方会出现任务进度条和「查看」入口，点了直达对应页面。' },
-    { sel: '#side-tour', title: '随时重看',
-      text: '忘了怎么用？点侧栏的「使用导览」随时重看本轮导览。' },
+      text: '导出完成后，结果区会出现「打开目录」按钮，点击即可打开导出文件夹。' },
+    { sel: '#side-wx', fb: '.side-foot', title: '任务与状态',
+      text: '这里显示微信连接状态；导出、同步等任务运行时，上方会出现任务进度与「查看」入口。' },
+    { sel: '#menu a[data-page="settings"]', title: '随时重看',
+      text: '忘了怎么用？随时可以在「设置 → 常用」中重新打开使用导览。' },
   ];
 
   function tourDone() { return localStorage.getItem(TOUR_DONE_KEY) === '1'; }
@@ -826,46 +1126,79 @@
     tourStart();
   }
 
-  /* 侧栏常驻「使用导览」入口：新用户、跳过过引导的用户与老用户都能重看 */
+  /* 导览已收至「设置 → 常用」：不再常驻主侧栏，仅暴露启动入口供设置页与命令面板调用 */
+  window.__sxTour = { start: () => { if (!overlayOpen) tourStart(); } };
   function ensureSideTour() {
-    let btn = document.getElementById('side-tour');
-    if (btn) return btn;
-    btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'side-tour';
-    btn.className = 'side-tour';
-    btn.title = '使用导览：分步高亮认识各页面入口';
-    btn.innerHTML = `<span class="side-tour-ico" aria-hidden="true">${TOUR_ICON}</span>` +
-      '<span>使用导览</span>';
-    btn.addEventListener('click', () => { if (!overlayOpen) tourStart(); });
-    const side = document.querySelector('.side');
-    const foot = side && side.querySelector('.side-foot');
-    if (!side || !foot) return btn;
-    side.insertBefore(btn, foot);
-    return btn;
+    const old = document.getElementById('side-tour');
+    if (old) old.remove();
+    return null;
   }
 
   initTheme();
+  initSideCollapsed();
   const themeBtn = document.getElementById('side-theme');
   const svg = (inner) =>
     `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
   const ICON_MOON = svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>');
   const ICON_SUN = svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"/>');
-  const syncThemeIcon = () => {
-    themeBtn.innerHTML = document.documentElement.dataset.theme === 'dark' ? ICON_SUN : ICON_MOON;
+  const ICON_SYS = svg('<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/>');
+  const syncThemeUi = () => {
+    const { mode, eff } = applyTheme(getThemePreference());
+    if (mode === 'system') {
+      themeBtn.innerHTML = ICON_SYS;
+      const tip = `主题：跟随系统（当前${eff === 'dark' ? '深色' : '浅色'}）· 点击切换`;
+      themeBtn.title = tip;
+      themeBtn.setAttribute('aria-label', tip);
+    } else if (mode === 'dark') {
+      themeBtn.innerHTML = ICON_MOON;
+      themeBtn.title = '主题：深色 · 点击切换';
+      themeBtn.setAttribute('aria-label', '主题：深色 · 点击切换');
+    } else {
+      themeBtn.innerHTML = ICON_SUN;
+      themeBtn.title = '主题：浅色 · 点击切换';
+      themeBtn.setAttribute('aria-label', '主题：浅色 · 点击切换');
+    }
   };
-  syncThemeIcon();
+  syncThemeUi();
   themeBtn.addEventListener('click', () => {
-    const el = document.documentElement;
-    el.dataset.theme = el.dataset.theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem('siwx-theme', el.dataset.theme);
-    syncThemeIcon();
+    const cur = getThemePreference();
+    const next = cur === 'system' ? 'light' : (cur === 'light' ? 'dark' : 'system');
+    try {
+      if (next === 'system') localStorage.removeItem('siwx-theme');
+      else localStorage.setItem('siwx-theme', next);
+    } catch (e) {}
+    syncThemeUi();
+    const label = next === 'light' ? '浅色模式' : (next === 'dark' ? '深色模式' : '跟随系统');
+    if (SX.toast) SX.toast(`已切换：${label}`, { key: 'theme', duration: 2200 });
   });
+  if (THEME_MEDIA) THEME_MEDIA.addEventListener('change', syncThemeUi);
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'siwx-theme') syncThemeUi();
+  });
+  const sideCmdBtn = document.getElementById('side-cmd-btn');
+  if (sideCmdBtn) {
+    sideCmdBtn.addEventListener('click', () => {
+      if (window.SXCommands && typeof window.SXCommands.open === 'function') {
+        window.SXCommands.open('all');
+      }
+    });
+  }
   const accCardBtn = document.getElementById('acc-card');  accCardBtn.addEventListener('click', () => {
     const pop = document.getElementById('acc-pop');
     if (pop && !pop.hidden && pop._close) closeAccPop();
     else openAccPop();
   });
+  /* 跳至主内容：只移动焦点，不改 hash（否则会被路由当作未知页面重定向） */
+  const skipLink = document.querySelector('.skip-link');
+  if (skipLink) {
+    skipLink.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const view = document.getElementById('view');
+      if (!view) return;
+      try { view.focus({ preventScroll: true }); } catch (e) { view.focus(); }
+      if (view.scrollIntoView) view.scrollIntoView({ block: 'start' });
+    });
+  }
   window.addEventListener('hashchange', navigate);
   ensureSideTour();
   sideStatus();

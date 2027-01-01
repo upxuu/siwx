@@ -8,13 +8,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # 测试闸门：旧配置里 CI 根本没有测试 job，任何 tag 都能在红测试上切出来；
   # 打包/发布/回写 version.json 全部 needs 本 job，测试不过就打不出包。
   test:
-    # 覆盖声明的最低版本（3.10）与 macOS：旧配置只有 Windows + 3.12，
+    # 覆盖声明的最低版本（3.10）、Linux 与 macOS：旧配置只有 Windows + 3.12，
     # 3.10 专有语法/标准库差异和 macOS 路径/编码差异都测不到。
     # fail-fast=false：一个平台红了也要看到其余平台的结果。
     runs-on: ${{ matrix.os }}
@@ -22,6 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-latest
+            python-version: "3.12"
           - os: windows-latest
             python-version: "3.12"
           - os: windows-latest
@@ -31,14 +33,18 @@ jobs:
           - os: macos-latest
             python-version: "3.12"
     steps:
+      # 取完整历史：隐私扫描需要 PR/推送区间内的全部提交（含每条提交信息），
+      # 浅克隆（默认 fetch-depth=1）下只能看到 HEAD 一条提交。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       # 隐私红线扫描（AGENTS.md 第三条的 CI 落地）：PR/push 的新增行命中即红灯。
       # 脚本只依赖 stdlib + git，放在装依赖之前，命中时尽快失败。
-      # 浅克隆（fetch-depth=1）下三点 diff 需要合并基，故按事件显式取另一端
-      # 提交（GitHub 支持按 SHA fetch），再用两点 diff（纯树比较，无需合并基）。
+      # 已取完整历史（fetch-depth: 0），仍按事件显式取 base/before 端点提交，
+      # 再用两点 diff（纯树比较，无需合并基）；提交信息一并扫描。
       - name: 隐私红线扫描（PR/push 新增行）
         shell: bash
         env:
@@ -57,6 +63,8 @@ jobs:
                 exit 1
               fi
               python scripts/privacy_scan.py --range "$BASE_SHA..HEAD"
+              # 提交信息同样公开（AGENTS.md 第三条）：逐条扫描 PR 内提交说明
+              git log --format=%B "$BASE_SHA..HEAD" | python scripts/privacy_scan.py --stdin
               ;;
             push)
               if [[ "$GIT_REF" == refs/tags/* ]]; then
@@ -67,6 +75,8 @@ jobs:
               elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO" ] \
                  && git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
                 python scripts/privacy_scan.py --range "$BEFORE_SHA..HEAD"
+                # 提交信息同样公开：扫描本次推送新增的提交说明
+                git log --format=%B "$BEFORE_SHA..HEAD" | python scripts/privacy_scan.py --stdin
               else
                 # 首次推送 / 强推后 before 不可达：浅克隆下无可靠 diff 范围，显式跳过
                 echo "before=$BEFORE_SHA 不可达（首次推送/强推），跳过增量扫描（提交前本地扫描为准）"
@@ -76,10 +86,52 @@ jobs:
               echo "event=$EVENT 无固定 diff 范围，跳过隐私红线扫描"
               ;;
           esac
+      # 静默 except 门禁（只依赖 stdlib + ast，装依赖前快速失败）：
+      # except: pass 无原因注释的存量按文件钉在脚本 BASELINE 里，基线只许下降。
+      - name: 静默 except 门禁（不许新增）
+        shell: bash
+        run: python scripts/check_silent_excepts.py
+      # 版本号与 UI_VERSION 缓存戳门禁（只依赖 stdlib，装依赖前快速失败）：
+      - name: 版本号与 UI_VERSION 缓存戳一致性
+        shell: bash
+        run: python scripts/check_version_consistency.py
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
+      # 轻量打包/资源导入校验（PR / push main 即跑，不必等 tag 打包）：
+      # spec 漏列 datas（ui/assets/templates/version.json）或核心模块导入即炸
+      # 类问题在这里提前暴露，且不引入 PyInstaller 依赖。
+      - name: 轻量打包/资源导入校验
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          root = Path.cwd()
+          required = [
+              root / "siwx" / "ui" / "index.html",
+              root / "siwx" / "assets",
+              root / "siwx" / "templates",
+              root / "version.json",
+          ]
+          missing = [str(p.relative_to(root)) for p in required if not p.exists()]
+          if missing:
+              raise SystemExit(f"打包资源缺失: {missing}")
+          for spec_rel in ("packaging/siwx-win.spec", "packaging/siwx-mac.spec"):
+              spec = (root / spec_rel).read_text(encoding="utf-8")
+              for needle in ('"ui"', '"siwx/assets"', '"siwx/templates"',
+                             '"version.json"'):
+                  if needle not in spec:
+                      raise SystemExit(f"{spec_rel} 未声明资源 {needle}")
+          import siwx
+          from siwx import app_factory
+          from siwx.plugins import (conditions, config, contract, loader,  # noqa: F401
+                                    registry, report)
+          if not app_factory.UI_DIR.is_dir():
+              raise SystemExit(f"UI_DIR 不存在: {app_factory.UI_DIR}")
+          print(f"资源与导入校验通过: version={siwx.__version__}")
+          PY
       # 语法门禁：项目没有 package.json（不存在 type=module），直接对 .js 跑
       # `node --check` 会按 CommonJS 解析而误报 import/export。复制成临时 .mjs
       # 后再检查，才是这些浏览器 ES 模块的真实语法环境。runner 自带 node。
@@ -89,25 +141,24 @@ jobs:
           set -euo pipefail
           node --version
           tmpdir="$(mktemp -d)"
-          for f in siwx/ui/app.js siwx/ui/common.js siwx/ui/pages/*.js \
-                   siwx/templates/default/renderer.js; do
+          trap 'rm -rf "$tmpdir"' EXIT
+          count=0
+          while IFS= read -r f; do
             [ -f "$f" ] || { echo "缺少文件: $f" >&2; exit 1; }
             tmp="$tmpdir/$(echo "$f" | tr '/' '_').mjs"
             cp "$f" "$tmp"
             node --check "$tmp"
             echo "ok: $f"
-          done
+            count=$((count + 1))
+          done < <(
+            find siwx/ui -path 'siwx/ui/vendor' -prune -o -type f -name '*.js' -print | LC_ALL=C sort
+            echo siwx/templates/default/renderer.js
+          )
+          [ "$count" -gt 1 ] || { echo "未找到 siwx/ui 下的 JS 文件" >&2; exit 1; }
+      - name: 贡献模板 YAML 校验
+        run: python scripts/check_contribution_templates.py
       - name: 全量测试
         run: python -m pytest -q -rs
-      - name: issue 模板校验不得被静默跳过
-        shell: bash
-        run: |
-          out=$(python -m pytest tests/test_regressions.py::TestContributionTemplates -q -rs)
-          echo "$out"
-          if echo "$out" | grep -qE "[0-9]+ skipped"; then
-            echo "TestContributionTemplates 被跳过（通常是缺 pyyaml），视为失败" >&2
-            exit 1
-          fi
 
   # 发布闸门（P1-6）：tag ↔ siwx.__version__ 的校验必须发生在 build/release 之前，
   # 否则 tag 与版本号不匹配时会先把 Release 公开、最后才失败。
@@ -139,10 +190,10 @@ jobs:
             exit 1
           fi
           echo "tag $TAG 与 siwx.__version__=$VERSION 一致"
-      # 五处版本号一致性（发版清单第 1 条的 --expect 口径）：tag 触发时把 tag 名
-      # 交给 check_version_consistency.py 校验五处实际值；非 tag 事件跳过。
+      # 四处版本号一致性（发版清单第 1 条的 --expect 口径）：tag 触发时把 tag 名
+      # 交给 check_version_consistency.py 校验四处实际值与 UI_VERSION；非 tag 事件跳过。
       # 本 job 在 build-*/release 之前（needs 链保证），校验不过打不出产物。
-      - name: 校验五处版本号一致（--expect tag）
+      - name: 校验四处版本号一致（--expect tag）
         env:
           REF: ${{ github.ref }}
           TAG: ${{ github.ref_name }}
@@ -228,8 +279,11 @@ jobs:
 
   release:
     needs: [build-windows, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # 仅 tag 触发发布：workflow_dispatch 时 github.ref_name 是分支名，不能当 Release tag
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -279,6 +333,8 @@ jobs:
     needs: [release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:

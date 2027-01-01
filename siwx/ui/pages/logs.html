@@ -2,8 +2,8 @@
   <div class="card">
     <div class="card-head"><h2>运行日志</h2>
       <span class="hint"><button id="log-mode" class="mini-btn" type="button"
-        title="切换日志展示口径：粗略隐藏 DEBUG 行，精细全部显示（落盘内容不受影响）">粗略模式</button>
-        · <span id="log-count">0 条</span></span></div>
+        title="切换日志展示详略：简洁隐藏 DEBUG 行，详细全部显示（落盘内容不受影响）">简洁模式</button>
+        · <span id="log-count">最近 0 条</span></span></div>
     <div class="log-actions">
       <!-- 级别筛选：自绘下拉（widgets.js），与全站下拉同一套交互与主题 -->
       <div id="log-filter"></div>
@@ -11,7 +11,7 @@
       <button id="log-pause" class="btn" aria-pressed="false">暂停</button>
       <button id="log-clear" class="btn">清空</button>
       <button id="log-copy" class="btn">复制日志</button>
-      <a id="log-download" class="btn" href="/api/logs/export" download>下载</a>
+      <a id="log-download" class="btn" href="/api/logs/export" download title="下载完整脱敏运行日志（含全量历史，不受当前筛选影响）">下载完整脱敏日志</a>
       <label class="chk"><input type="checkbox" id="log-ts"> 时间戳</label>
       <label class="chk"><input type="checkbox" id="log-auto" checked> 自动滚动</label>
     </div>

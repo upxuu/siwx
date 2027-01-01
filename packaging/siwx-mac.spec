@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# macOS 构建：.app（功能同 Windows 版，运行时提示仅支持 Windows）
+# macOS 构建：.app（支持 Keychain / LLDB 密钥提取及 wxgf 转码回退链路）
 import sys
 from pathlib import Path
 

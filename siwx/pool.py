@@ -5,12 +5,18 @@ Windows spawn 模式要求 worker 为模块顶层函数；子进程通过 run.py
 """
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
 from siwx import logger as _slog
+from siwx import paths as _paths
 
 CACHE_NAME = ".siwx_cache.json"
+
+# 缓存清单写锁：同一进程内多个解密任务并发写同一输出目录时串行化
+# （paths.atomic_write_json 已用唯一临时名 + os.replace，锁保证读改写不交错）。
+_MANIFEST_LOCK = threading.RLock()
 
 
 def sanitize_manifest(manifest: dict) -> dict:
@@ -33,26 +39,48 @@ def manifest_has_keys(manifest: dict) -> bool:
     return any(isinstance(v, dict) and "key" in v for v in manifest.values())
 
 
-def load_manifest(out_dir) -> dict:
+def load_manifest_with_flag(out_dir):
+    """读取缓存清单 → (sanitized_manifest, had_keys)。
+
+    had_keys 在 sanitize **之前**对原始磁盘 JSON 检测——旧版落盘文件含明文
+    `key` 时必须能被调用方感知并立即重写清理（sanitize 之后再检查永远是 False）。
+    文件不存在返回 ({}, False)；读取/解析失败告警后返回 ({}, False)。
+    """
     p = Path(out_dir) / CACHE_NAME
     try:
-        return sanitize_manifest(json.loads(p.read_text(encoding="utf-8")))
+        raw = json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}   # 首次运行本来就没有缓存清单，不算损坏
+        return {}, False   # 首次运行本来就没有缓存清单，不算损坏
     except Exception as e:
         # 审计 §3.2：缓存损坏被当首次运行 → 全量重解，原因必须可见
         _slog.warn("pool", f"缓存清单加载失败 {p}: {type(e).__name__}: {e}")
-        return {}
+        return {}, False
+    if not isinstance(raw, dict):
+        _slog.warn("pool", f"缓存清单格式无效（顶层不是 dict）{p}")
+        return {}, False
+    had_keys = manifest_has_keys(raw)
+    return sanitize_manifest(raw), had_keys
+
+
+def load_manifest(out_dir) -> dict:
+    """兼容签名：只返回已剥离明文密钥的缓存清单。"""
+    return load_manifest_with_flag(out_dir)[0]
 
 
 def save_manifest(out_dir, manifest: dict) -> None:
     p = Path(out_dir)
+    cache_path = p / CACHE_NAME
     try:
         p.mkdir(parents=True, exist_ok=True)
-        (p / CACHE_NAME).write_text(
-            json.dumps(sanitize_manifest(manifest), ensure_ascii=False, indent=1),
-            encoding="utf-8"
-        )
+        _paths.atomic_write_json(cache_path, sanitize_manifest(manifest),
+                                 lock=_MANIFEST_LOCK, indent=1,
+                                 ensure_ascii=False)
+        if os.name != "nt":
+            # mkstemp 本身即 0600；显式收紧并记录失败，避免权限宽松残留
+            try:
+                cache_path.chmod(0o600)
+            except OSError as ce:
+                _slog.detailed("pool", f"缓存清单 chmod 0600 失败 {cache_path}: {ce}")
     except OSError as e:
         # 审计 §3.2：产物在、清单丢 → 下次全量重解。只补日志，不改传播语义
         _slog.error("pool", f"缓存清单写入失败 {out_dir}: {e}")

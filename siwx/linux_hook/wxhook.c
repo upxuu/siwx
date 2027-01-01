@@ -144,23 +144,141 @@ static void try_dump(const char *tag, unsigned long ptr, unsigned long len)
     hexline(tag, ptr, len, tmp, 32);
 }
 
+static void emit_error(const char *msg)
+{
+    char buf[160];
+    int off = 0;
+    const char *p = "ERROR ";
+    while (*p && off < (int)sizeof buf - 2)
+        buf[off++] = *p++;
+    while (*msg && off < (int)sizeof buf - 2)
+        buf[off++] = *msg++;
+    buf[off++] = '\n';
+    emit(buf, off);
+}
+
+static int hex_val(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* 校验 addr 落在 /proc/self/maps 中带 x 权限的映射内。只用 open/read/close
+ * 等 async-signal-safe 调用，不碰 stdio/malloc（可能从信号上下文进入）。 */
+static int addr_in_exec_mapping(unsigned long addr)
+{
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[2048];
+    int state = 0;   /* 0=start, 1=end, 2=perms, 3=skip 到行尾 */
+    unsigned long start = 0, end = 0;
+    int perm_idx = 0, has_x = 0, ok = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (c == '\n') {
+                state = 0;
+                start = 0;
+                end = 0;
+                perm_idx = 0;
+                has_x = 0;
+                continue;
+            }
+            if (state == 0) {
+                if (c == '-') {
+                    state = 1;
+                    end = 0;
+                } else {
+                    int v = hex_val(c);
+                    if (v >= 0)
+                        start = start * 16 + (unsigned long)v;
+                }
+            } else if (state == 1) {
+                if (c == ' ') {
+                    state = 2;
+                    perm_idx = 0;
+                    has_x = 0;
+                } else {
+                    int v = hex_val(c);
+                    if (v >= 0)
+                        end = end * 16 + (unsigned long)v;
+                }
+            } else if (state == 2) {
+                if (perm_idx < 4) {
+                    if (perm_idx == 2 && c == 'x')
+                        has_x = 1;
+                    perm_idx++;
+                    if (perm_idx == 4) {
+                        if (has_x && addr >= start && addr < end) {
+                            ok = 1;
+                            break;
+                        }
+                        state = 3;
+                    }
+                }
+            }
+        }
+        if (ok)
+            break;
+    }
+    close(fd);
+    return ok;
+}
+
 static void arming(int on)
 {
     unsigned long page = g_bp & ~0xFFFUL;
     if (on) {
+        if (!g_bp || !addr_in_exec_mapping(g_bp)) {
+            emit_error("bp-not-exec");
+            g_armed = 0;
+            return;
+        }
         unsigned char cur;
         memcpy(&cur, (void *)g_bp, 1);
         if (cur == 0xCC)
             return;
+        if (mprotect((void *)page, 0x1000,
+                     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            emit_error("mprotect-rwx");
+            return;   /* 失败：不写 g_bp、不置 g_armed */
+        }
         g_orig_byte = cur;
-        mprotect((void *)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
         *(volatile unsigned char *)g_bp = 0xCC;
-        mprotect((void *)page, 0x1000, PROT_READ | PROT_EXEC);
+        if (mprotect((void *)page, 0x1000, PROT_READ | PROT_EXEC) != 0) {
+            /* 恢复只读执行失败：回滚已写入的 INT3，绝不留无人处理的断点 */
+            emit_error("mprotect-rx");
+            if (mprotect((void *)page, 0x1000,
+                         PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                *(volatile unsigned char *)g_bp = cur;
+                (void)mprotect((void *)page, 0x1000,
+                               PROT_READ | PROT_EXEC);
+            }
+            g_armed = 0;
+            return;
+        }
         g_armed = 1;
     } else {
-        mprotect((void *)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        if (!g_bp)
+            return;
+        if (mprotect((void *)page, 0x1000,
+                     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            /* 无法去掉写保护就不能复原原字节：断点仍在，g_armed 保持 1 */
+            emit_error("mprotect-off-rwx");
+            return;
+        }
         *(volatile unsigned char *)g_bp = g_orig_byte;
-        mprotect((void *)page, 0x1000, PROT_READ | PROT_EXEC);
+        if (mprotect((void *)page, 0x1000, PROT_READ | PROT_EXEC) != 0)
+            emit_error("mprotect-off-rx");
         g_armed = 0;
     }
 }

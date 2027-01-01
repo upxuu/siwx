@@ -50,10 +50,10 @@ siwx/
 ├─ discover.py             # 跨平台微信目录 / 账号发现
 ├─ strategies/             # 密钥提取策略链
 ├─ extract.py              # 编排：全局收割 → 策略链 → 解密
-├─ media.py                # 图片 / 表情 / 头像解密
+├─ media/                  # 图片 / 表情 / 头像解密包
 ├─ voice.py                # 语音（SILK）元数据与数据读取
 ├─ export_stream.py        # 流式消息解析
-├─ exporter.py             # 多格式导出引擎
+├─ exporter/               # 多格式导出引擎包
 ├─ api_*.py                # Flask 蓝图（chat / settings / update / plugins ...）
 ├─ mcp_server.py           # MCP Server（stdio + JSON-RPC 2.0）
 ├─ env_info.py             # 环境信息采集（bug 报告用）
@@ -93,11 +93,16 @@ docs(readme): 补充常见问题
 
 ```bash
 # 完整回归（提交前必须全绿）
-python -m unittest discover -s tests
+python -m pytest
 
-# 单个测试文件 / 单个用例
-python -m unittest tests.test_regressions
-python -m unittest tests.test_regressions.TestVersionSource
+# 单个测试文件 / 单个用例（或按改动精准跑：python scripts/verify_changed.py）
+python -m pytest tests/test_reg_export.py
+python -m pytest tests/test_reg_export.py -k TestExport
+
+# CI 同款静态门禁（版本号/缓存戳、静默 except、贡献模板）
+python scripts/check_version_consistency.py
+python scripts/check_silent_excepts.py
+python scripts/check_contribution_templates.py
 ```
 
 前端改动请顺带做语法检查。项目没有 `package.json`（不存在 `type=module`），

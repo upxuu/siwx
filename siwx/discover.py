@@ -3,6 +3,8 @@ import json
 import os
 import platform
 import string
+import tempfile
+import threading
 from pathlib import Path
 
 try:
@@ -20,6 +22,9 @@ WECHAT_PROCESSES_LINUX = ("wechat", "weixin", "wechat-bin")
 # 缺 psutil 的告警只打一次：find_wechat_pids 会被策略链/轮询高频调用，
 # 每次打会刷满日志（同 `_MIGRATION_WARNED` 的套路）。
 _PSUTIL_WARNED = False
+# RLock：add_manual_data_dir 持锁期间会调用 load_manual_data_dirs →
+# _migrate_legacy_manual_paths，同一线程需要可重入（否则自锁死）。
+_MANUAL_PATHS_LOCK = threading.RLock()
 
 
 def manual_paths_file() -> Path:
@@ -55,48 +60,71 @@ def _warn_once(key: str, msg: str) -> None:
     _slog.warn("discover", msg)
 
 
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """唯一临时名 + os.replace 原子写字节（含真实路径的配置也收紧到 0600）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        try:
+            Path(tmp_name).chmod(0o600)
+        except OSError:
+            pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass  # 临时文件清理失败不掩盖主异常
+        raise
+
+
 def _migrate_legacy_manual_paths(dest: Path) -> None:
     """把旧位置的 wechat_paths.json 原子迁移到数据目录。
 
     - 目标已存在：以数据目录为准，旧文件不动（只告警提示残留，可手动删除）；
-    - 目标不存在而旧文件存在：同目录 `.tmp` + replace 复制（权限尽量 0600），
-      成功后才删除旧文件；
+    - 目标不存在而旧文件存在：合法 JSON 经 paths.atomic_write_json、否则按
+      原始字节走唯一临时名 + replace 复制（权限 0600），成功后才删除旧文件；
+    - 与保存共用 _MANUAL_PATHS_LOCK，避免与并发保存互相踩；
     - 复制失败（权限/跨盘/占用）：保留旧文件并告警，调用方回退读旧文件；
     - 删除旧文件失败：只告警（Windows 上被杀软/索引占用常见）。
     """
     legacy = _legacy_manual_paths_file()
     if _same_file(legacy, dest):      # SIWX_DATA_DIR 恰好指到安装目录
         return
-    try:
-        if not legacy.is_file():
-            return
-        if dest.exists():
-            _warn_once(f"residual:{dest}",
-                       f"数据目录已有 {dest.name}，旧位置仍有同名残留文件，请手动删除")
-            return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        tmp.write_bytes(legacy.read_bytes())
+    with _MANUAL_PATHS_LOCK:
         try:
-            tmp.chmod(0o600)          # 含真实绝对路径/账号目录名
-        except OSError:
-            pass
-        tmp.replace(dest)
-    except OSError as e:
-        _warn_once(f"migrate:{dest}",
-                   f"迁移旧 {dest.name} 失败，继续读取旧位置: "
-                   f"{type(e).__name__}: {e}")
+            if not legacy.is_file():
+                return
+            if dest.exists():
+                _warn_once(f"residual:{dest}",
+                           f"数据目录已有 {dest.name}，旧位置仍有同名残留文件，请手动删除")
+                return
+            raw = legacy.read_bytes()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                # 旧文件不是合法 JSON：原样按字节迁移（仍用唯一临时名）
+                _atomic_write_bytes(dest, raw)
+            else:
+                _paths.atomic_write_json(dest, data, indent=2)
+                try:
+                    dest.chmod(0o600)   # 含真实绝对路径/账号目录名
+                except OSError:
+                    pass
+        except OSError as e:
+            _warn_once(f"migrate:{dest}",
+                       f"迁移旧 {dest.name} 失败，继续读取旧位置: "
+                       f"{type(e).__name__}: {e}")
+            return
         try:
-            dest.with_suffix(dest.suffix + ".tmp").unlink(missing_ok=True)
-        except OSError:
-            pass
-        return
-    try:
-        legacy.unlink()
-        _slog.info("discover", f"{dest.name} 已迁移到应用数据目录")
-    except OSError as e:
-        _warn_once(f"unlink:{legacy}",
-                   f"旧 {dest.name} 删除失败，请手动删除: {type(e).__name__}: {e}")
+            legacy.unlink()
+            _slog.info("discover", f"{dest.name} 已迁移到应用数据目录")
+        except OSError as e:
+            _warn_once(f"unlink:{legacy}",
+                       f"旧 {dest.name} 删除失败，请手动删除: {type(e).__name__}: {e}")
 
 
 def load_manual_data_dirs() -> list:
@@ -112,11 +140,23 @@ def load_manual_data_dirs() -> list:
             return []
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         # 审计 §3.6：配置损坏静默返回空 → 引导页直接回空，无从排查
+        # （ValueError 已含 json.JSONDecodeError 与 UnicodeDecodeError）
         _slog.warn("discover", f"手动路径配置损坏 {p.name}: {e}")
         return []
-    paths = raw.get("paths", raw if isinstance(raw, list) else [])
+    if isinstance(raw, list):
+        paths = raw
+    elif isinstance(raw, dict):
+        paths = raw.get("paths", [])
+        if not isinstance(paths, list):
+            _slog.warn("discover", f"手动路径配置格式异常 {p.name}: paths 不是列表")
+            paths = []
+    else:
+        _slog.warn("discover",
+                   f"手动路径配置格式异常 {p.name}: 顶层应为 list 或 dict"
+                   f"（{type(raw).__name__}）")
+        paths = []
     out, seen = [], set()
     for item in paths:
         r = validate_db_path(str(item or ""))
@@ -131,8 +171,8 @@ def load_manual_data_dirs() -> list:
     return out
 
 
-def save_manual_data_dirs(db_dirs: list) -> None:
-    """保存已验证的手动目录，自动去重并保留可用项。"""
+def _save_manual_data_dirs_unlocked(db_dirs: list) -> None:
+    """内部无锁保存已验证的手动目录。"""
     valid, seen = [], set()
     for item in db_dirs or []:
         r = validate_db_path(str(item or ""))
@@ -144,11 +184,13 @@ def save_manual_data_dirs(db_dirs: list) -> None:
             continue
         seen.add(key)
         valid.append(db)
-    p = manual_paths_file()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps({"paths": valid}, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    _paths.atomic_write_json(manual_paths_file(), {"paths": valid}, indent=2)
+
+
+def save_manual_data_dirs(db_dirs: list) -> None:
+    """保存已验证的手动目录，自动去重并保留可用项。"""
+    with _MANUAL_PATHS_LOCK:
+        _save_manual_data_dirs_unlocked(db_dirs)
 
 
 def add_manual_data_dir(path_str: str) -> dict:
@@ -157,9 +199,10 @@ def add_manual_data_dir(path_str: str) -> dict:
     if not r.get("ok"):
         return r
     accounts = r.get("accounts") or [{"wxid": r["wxid"], "db_dir": r["db_dir"]}]
-    existing = [db for _wxid, db in load_manual_data_dirs()]
-    existing.extend(a["db_dir"] for a in accounts)
-    save_manual_data_dirs(existing)
+    with _MANUAL_PATHS_LOCK:
+        existing = [db for _wxid, db in load_manual_data_dirs()]
+        existing.extend(a["db_dir"] for a in accounts)
+        _save_manual_data_dirs_unlocked(existing)
     r["saved"] = True
     return r
 

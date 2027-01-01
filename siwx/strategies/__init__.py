@@ -7,7 +7,8 @@
 
 日志双写（审计 §2.1）：策略层只持有注入的 ctx["log"]，看不到 logger 模块；
 双写发生在本注入点——每个策略运行前把 ctx["log"] 重新包装为带策略标签
-（strategy:<name>）的双写回调，任务轨原样转发、结构化轨受 Debug 开关控制。
+（strategy:<name>）的双写回调，任务轨原样转发、结构化轨文件轨无条件记录
+（Debug 开关仅控环形缓冲/UI）。
 """
 import platform
 import traceback

@@ -1,7 +1,7 @@
 """入口输入校验 —— 账号名与本地路径的统一规则。
 
 历史上每个蓝图各写一遍：api_sns 有 _ACCOUNT_RE + resolve/relative_to，
-而 api_settings（清除）、server.py（/api/run 的 db_dir/out_dir）、
+而 api_settings（清除）、app_factory.py（/api/run 的 db_dir/out_dir）、
 mcp_server（账号拼接）完全没有。同一类「account 拼本地路径」的输入，
 在一处被挡住、在另一处却能穿越到 out_root 之外（api_settings 的
 wxid 裸取甚至能删任意目录）。这里收成一份，所有 HTTP/MCP 入口共用。

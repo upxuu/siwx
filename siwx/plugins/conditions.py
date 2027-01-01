@@ -12,6 +12,8 @@
 """
 import os
 import platform as _platform
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +24,60 @@ KNOWN_KEYS = (
     "requires_decrypted", "requires_account", "wechat_running",
     "env", "platform", "min_version", "config", "any_of",
 )
+
+# 条件递归（any_of）最大嵌套深度：超过即失败关闭，防恶意/畸形条件打爆递归栈。
+MAX_CONDITION_DEPTH = 8
+
+# 已解密账号目录扫描的短 TTL 缓存：多页面/多请求共享一次目录扫描。
+# 只缓存账号目录（磁盘扫描最贵且短时间变动不敏感）；wechat_running 每次
+# 实时探测，避免状态栏/测试在进程状态变化后拿到陈旧值。
+_CACHE_TTL = 2.0
+_accounts_cache = {"key": None, "ts": 0.0, "value": None}
+_accounts_cache_lock = threading.Lock()
+
+
+def clear_cache() -> None:
+    """清空条件上下文短 TTL 缓存（测试与账号目录变更后调用）。"""
+    with _accounts_cache_lock:
+        _accounts_cache["key"] = None
+        _accounts_cache["ts"] = 0.0
+        _accounts_cache["value"] = None
+
+
+def _scan_decrypted_accounts() -> list:
+    accounts = []
+    try:
+        from siwx import paths
+        root = paths.out_root()
+        if root.is_dir():
+            for d in root.iterdir():
+                if (d / "message").is_dir():
+                    accounts.append(d.name)
+    except Exception as e:
+        # 采集失败 → requires_decrypted/requires_account 条件把插件页静默隐藏
+        log.detailed("plugin", f"条件上下文: 解密账号目录扫描失败: "
+                               f"{type(e).__name__}: {e}")
+    return accounts
+
+
+def _decrypted_accounts() -> list:
+    try:
+        from siwx import paths
+        cache_key = str(paths.out_root())
+    except Exception:
+        cache_key = None
+    now = time.monotonic()
+    with _accounts_cache_lock:
+        val = _accounts_cache["value"]
+        if (val is not None and _accounts_cache["key"] == cache_key
+                and now - _accounts_cache["ts"] < _CACHE_TTL):
+            return list(val)
+    scanned = _scan_decrypted_accounts()
+    with _accounts_cache_lock:
+        _accounts_cache["key"] = cache_key
+        _accounts_cache["ts"] = now
+        _accounts_cache["value"] = list(scanned)
+    return scanned
 
 
 @dataclass
@@ -36,24 +92,12 @@ class ConditionContext:
     @classmethod
     def build(cls, plugin_config: dict = None) -> "ConditionContext":
         """从当前运行环境采集上下文。任何异常都降级为保守值。"""
-        accounts = []
-        try:
-            from siwx import paths
-            root = paths.out_root()
-            if root.is_dir():
-                for d in root.iterdir():
-                    if (d / "message").is_dir():
-                        accounts.append(d.name)
-        except Exception as e:
-            # 采集失败 → requires_decrypted/requires_account 条件把插件页静默隐藏
-            log.detailed("plugin", f"条件上下文: 解密账号目录扫描失败: "
-                                   f"{type(e).__name__}: {e}")
+        accounts = _decrypted_accounts()
 
         running = False
         try:
-            if _platform.system() == "Windows":
-                from siwx.discover import find_wechat_pids
-                running = bool(find_wechat_pids())
+            from siwx.discover import find_wechat_pids
+            running = bool(find_wechat_pids())
         except Exception as e:
             log.detailed("plugin", f"条件上下文: 微信进程检测失败: "
                                    f"{type(e).__name__}: {e}")
@@ -121,14 +165,23 @@ def _match_platform(spec) -> bool:
 def evaluate(condition, ctx: ConditionContext = None) -> bool:
     """求值一个条件 dict；空/None 视为真（无条件显示）。
 
-    任何意外都不应让页面消失 —— 异常时保守返回 False 并交由上层记录。
+    非 dict 条件或求值异常均失败关闭（返回 False），由上层记录告警。
     """
-    if not condition:
+    return _evaluate(condition, ctx, 0)
+
+
+def _evaluate(condition, ctx: ConditionContext, depth: int) -> bool:
+    if depth > MAX_CONDITION_DEPTH:
+        log.warn("plugin", f"页面条件嵌套超过 {MAX_CONDITION_DEPTH} 层，按不满足处理")
+        return False
+    if condition is None:
         return True
     if not isinstance(condition, dict):
-        # 条件非 dict 被宽放为"显示"——与异常时"隐藏"方向不一致，留痕
-        log.detailed("plugin", f"页面条件非 dict（{type(condition).__name__}），"
-                               f"宽放为显示")
+        # 非 dict 条件不再宽放为"显示"：与异常时"隐藏"方向保持一致（失败关闭）
+        log.warn("plugin", f"页面条件非 dict（{type(condition).__name__}），"
+                           f"按不满足处理")
+        return False
+    if not condition:
         return True
     if ctx is None:
         ctx = ConditionContext.build()
@@ -162,7 +215,7 @@ def evaluate(condition, ctx: ConditionContext = None) -> bool:
 
         any_of = condition.get("any_of")
         if isinstance(any_of, list) and any_of:
-            if not any(evaluate(c, ctx) for c in any_of):
+            if not any(_evaluate(c, ctx, depth + 1) for c in any_of):
                 return False
 
         return True
@@ -178,6 +231,8 @@ def explain(condition, ctx: ConditionContext = None) -> str:
     """给出一条人类可读的"为什么显示/隐藏"，供设置页调试。"""
     if not condition:
         return "无显示条件"
+    if not isinstance(condition, dict):
+        return "条件格式非法"
     if evaluate(condition, ctx):
         return "条件已满足"
     reasons = []

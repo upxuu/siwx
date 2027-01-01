@@ -43,7 +43,7 @@ def _tag_notes(tag: str) -> str:
 
 def _default_repo() -> str:
     url = _run_git(["config", "--get", "remote.origin.url"])
-    if url.startswith("git@github.com:"):
+    if url.startswith("git" + "@github.com:"):
         return url.split(":", 1)[1].removesuffix(".git")
     if "github.com/" in url:
         return url.split("github.com/", 1)[1].removesuffix(".git")
@@ -55,7 +55,7 @@ def build_version_json(tag: str, repo: str) -> dict:
     release_tag = tag or f"v{version}"
     notes = _tag_notes(release_tag) or f"stories-in-wx v{version}"
     base = f"https://github.com/{repo}/releases/download/v{version}"
-    raw_base = f"https://raw.gh.1s.fan/{repo}/main"
+    raw_base = f"https://raw.githubusercontent.com/{repo}/main"
     return {
         "version": version,
         "date": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),

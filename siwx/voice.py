@@ -8,9 +8,11 @@
 
 转码策略默认使用 pilk：SILK 先由 pilk 解为裸 PCM，再用 Python 标准库 wave
 封装为 WAV，不要求 ffmpeg。若 pilk 不可用，可通过 SIWX_SILK_DECODER、项目内置
-解码器或 PATH 中已有的 silk_v3_decoder/silk-decoder/decoder 兜底；仍不可转码时
-保留原始 SILK 下载/导出，并给出明确原因。
+具名解码器（silk_v3_decoder/silk-decoder/silk_decoder）或 PATH 中已有的同名解码器
+兜底（不从 cwd 或通用名 "decoder" 自动发现）；仍不可转码时保留原始 SILK 下载/
+导出，并给出明确原因（错误文案中本机临时目录前缀已脱敏）。
 """
+import html
 import os
 import re
 import shlex
@@ -19,10 +21,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 from pathlib import Path
 
 from siwx import logger as _voice_logger
+from siwx.db_utils import open_readonly_db
 
 
 SILK_MAGIC = b"#!SILK_V3"
@@ -63,7 +67,14 @@ def parse_voice_meta(text: str) -> dict | None:
                 pass
             return default
 
-    return {
+    transcript = html.unescape(attrs.get("voicetrans") or "").strip()
+    if not transcript:
+        tm = re.search(r"<voicetrans>(.*?)</voicetrans>", text, re.S)
+        if tm:
+            raw_t = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", tm.group(1), flags=re.S)
+            transcript = html.unescape(raw_t).strip()
+
+    meta = {
         "durationMs": as_int("voicelength"),
         "size": as_int("length"),
         "voiceFormat": as_int("voiceformat"),
@@ -72,6 +83,9 @@ def parse_voice_meta(text: str) -> dict | None:
         "voiceMd5": attrs.get("voicemd5", ""),
         "silkLength": as_int("silklength"),
     }
+    if transcript:
+        meta["transcript"] = transcript
+    return meta
 
 
 def _clean_voice_data(data: bytes) -> tuple[bytes, int]:
@@ -129,7 +143,8 @@ def _resource_roots() -> list[Path]:
     if getattr(sys, "frozen", False):
         roots.append(Path(sys.executable).resolve().parent)
     here = Path(__file__).resolve().parent
-    roots.extend([here, here.parent, Path.cwd()])
+    # 绝不扫描 Path.cwd()：用户启动目录不可控，提前放入同名 exe 可劫持解码链
+    roots.extend([here, here.parent])
 
     uniq: list[Path] = []
     seen = set()
@@ -145,8 +160,11 @@ def _resource_roots() -> list[Path]:
 
 
 def _bundled_decoder_candidates() -> list[tuple[str, list[str]]]:
-    """查找随项目源码或 PyInstaller 产物一起携带的 SILK 解码器。"""
-    exe_names = ["silk_v3_decoder", "silk-decoder", "silk_decoder", "decoder"]
+    """查找随项目源码或 PyInstaller 产物一起携带的 SILK 解码器。
+
+    只认具名解码器（silk_v3_decoder/silk-decoder/silk_decoder），不扫描
+    通用名 "decoder" 与 "." 子目录（防 cwd/工作目录投放同名程序劫持）。"""
+    exe_names = ["silk_v3_decoder", "silk-decoder", "silk_decoder"]
     if os.name == "nt":
         exe_names = [name + ".exe" for name in exe_names] + exe_names
     subdirs = (
@@ -156,7 +174,6 @@ def _bundled_decoder_candidates() -> list[tuple[str, list[str]]]:
         Path("vendor") / "silk-decoder",
         Path("vendor"),
         Path("bin"),
-        Path("."),
     )
     out: list[tuple[str, list[str]]] = []
     seen = set()
@@ -175,20 +192,51 @@ def _bundled_decoder_candidates() -> list[tuple[str, list[str]]]:
     return out
 
 
+_DECODER_CACHE: dict = {}
+_DECODER_CACHE_LOCK = threading.Lock()
+
+
 def _decoder_candidates() -> list[tuple[str, list[str]]]:
-    """返回可尝试的 SILK 解码器命令；项目内置优先，其次用户环境。"""
+    """返回可尝试的 SILK 解码器命令；项目内置优先，其次用户环境。
+
+    结果按 (资源根, SIWX_SILK_DECODER, PATH) 缓存，避免逐条语音重复扫目录/
+    which。PATH 中只认具名 SILK 解码器，不认通用名 "decoder"（易被无关程序
+    或投放程序冒充）。"""
+    roots = tuple(str(r) for r in _resource_roots())
+    env = os.environ.get("SIWX_SILK_DECODER", "")
+    key = (roots, env, os.environ.get("PATH", ""))
+    with _DECODER_CACHE_LOCK:
+        hit = _DECODER_CACHE.get(key)
+        if hit is not None:
+            return list(hit)
     out: list[tuple[str, list[str]]] = []
     out.extend(_bundled_decoder_candidates())
-    env = os.environ.get("SIWX_SILK_DECODER")
     if env:
         parts = _split_command(env)
         if parts:
             out.append(("SIWX_SILK_DECODER", parts))
-    for name in ("silk_v3_decoder", "silk-decoder", "silk_decoder", "decoder"):
+    for name in ("silk_v3_decoder", "silk-decoder", "silk_decoder"):
         exe = shutil.which(name)
         if exe:
             out.append((name, [exe]))
-    return out
+    with _DECODER_CACHE_LOCK:
+        _DECODER_CACHE[key] = tuple(out)
+    return list(out)
+
+
+def _redact_tmp_paths(msg: str) -> str:
+    """对外错误文案脱敏：把本机临时目录前缀替换为 <tmp>（防泄漏用户名路径）。"""
+    if not msg:
+        return msg if isinstance(msg, str) else ""
+    s = str(msg)
+    try:
+        bases = {tempfile.gettempdir(), str(Path(tempfile.gettempdir()).resolve())}
+    except OSError:
+        bases = {tempfile.gettempdir()}
+    for base in sorted((b for b in bases if b), key=len, reverse=True):
+        s = s.replace(base, "<tmp>")
+        s = s.replace(base.replace("\\", "/"), "<tmp>")
+    return s
 
 
 def _run_decoder_command(parts: list[str], silk_path: Path, pcm_path: Path,
@@ -213,10 +261,10 @@ def _run_decoder_command(parts: list[str], silk_path: Path, pcm_path: Path,
         proc = subprocess.run(tokens, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=20, check=False, creationflags=flags)
     except Exception as e:
-        return None, str(e)
+        return None, _redact_tmp_paths(str(e))
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")
-        return None, err.strip()[:300] or f"退出码 {proc.returncode}"
+        return None, _redact_tmp_paths(err.strip()[:300]) or f"退出码 {proc.returncode}"
     if pcm_path.is_file() and pcm_path.stat().st_size > 0:
         return pcm_path.read_bytes(), ""
     if proc.stdout:
@@ -245,7 +293,7 @@ def _decode_silk_to_pcm_with_pilk(data: bytes) -> tuple[bytes | None, str, str]:
             if pcm_path.is_file() and pcm_path.stat().st_size > 0:
                 return pcm_path.read_bytes(), "", "pilk"
     except Exception as e:
-        return None, str(e), "pilk"
+        return None, _redact_tmp_paths(str(e)) or type(e).__name__, "pilk"
     return None, "pilk 未输出 PCM", "pilk"
 
 
@@ -264,7 +312,7 @@ def _decode_silk_to_pcm_with_command(data: bytes, sample_rate: int) -> tuple[byt
             pcm, err = _run_decoder_command(parts, silk_path, pcm_path, sample_rate)
             if pcm:
                 return pcm, "", name
-            last_err = err or last_err
+            last_err = _redact_tmp_paths(err or last_err)
             try:
                 if pcm_path.exists():
                     pcm_path.unlink()
@@ -368,8 +416,7 @@ def get_voice(acc_dir: Path, chat: str = "", local_id: int = 0,
 
     for db in sorted(msg_dir.glob("media_*.db"), reverse=True):
         try:
-            conn = sqlite3.connect(db)
-            try:
+            with open_readonly_db(db) as conn:
                 if not conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' AND name='VoiceInfo'"
                 ).fetchone():
@@ -403,8 +450,6 @@ def get_voice(acc_dir: Path, chat: str = "", local_id: int = 0,
                         "format": ext,
                         "mimetype": ctype,
                     }
-            finally:
-                conn.close()
         except sqlite3.Error as e:
             # 审计 §4.5：media_*.db 损坏静默跳过——"真没有"与"库打不开"分不清。
             # 必须绑定 e（原 `except sqlite3.Error:` 照抄文档会 NameError）

@@ -33,9 +33,30 @@ import psutil
 from siwx import keystore
 from siwx import logger as _slog
 from siwx import paths as _paths
+from siwx import discover as _discover
 from siwx.discover import find_wechat_data_dirs, find_wechat_pids
 from siwx.pack import write_pack
 from siwx.sqlcipher import collect_db_files, decrypt_database
+
+# 兼容两处 mock 入口：测试可能 patch siwx.backup.find_wechat_pids，也可能
+# patch siwx.discover.find_wechat_pids（仓库既有惯例）。模块级导入的名字
+# 若被测试替换则优先用它，否则动态取 siwx.discover 上的当前实现。
+_ORIG_FIND_PIDS = find_wechat_pids
+_ORIG_FIND_DIRS = find_wechat_data_dirs
+
+
+def _find_wechat_pids():
+    local = globals().get("find_wechat_pids")
+    if local is not None and local is not _ORIG_FIND_PIDS:
+        return local()
+    return _discover.find_wechat_pids()
+
+
+def _find_wechat_data_dirs():
+    local = globals().get("find_wechat_data_dirs")
+    if local is not None and local is not _ORIG_FIND_DIRS:
+        return local()
+    return _discover.find_wechat_data_dirs()
 
 MSG_COLUMNS = [
     "local_id", "server_id", "local_type", "sort_seq", "real_sender_id",
@@ -46,7 +67,7 @@ MSG_COLUMNS = [
 
 
 def _dedup_sid(row, sid_i):
-    """消息行 server_id 去重键（与 siwx/restore.py 同一口径）：
+    """消息行 server_id 去重键（与 siwx/restore/dedup.py 同一口径）：
     仅 server_id>0 参与去重；0/NULL（系统类/未同步消息）返回 None，
     调用方必须放行——0 值在库中大量并存，按裸值去重会把同会话
     除首条外的 0 值消息全部静默塌缩。"""
@@ -61,15 +82,36 @@ class BackupAborted(Exception):
 # ── 微信进程终止 ───────────────────────────────────────────────
 
 
+def _proc_identity(pid):
+    """(进程名小写, create_time) —— 用于防 PID 复用误杀/误判。读不到返回 None。"""
+    try:
+        p = psutil.Process(pid)
+        return ((p.name() or "").casefold(), round(float(p.create_time()), 3))
+    except (psutil.Error, OSError):
+        return None
+
+
+def _same_instance(orig, cur) -> bool:
+    """快照与当前身份是否同一进程。任一侧读不到身份时保守信任调用方
+    （调用方已由 find_wechat_pids 按进程名筛过）。"""
+    if orig is None or cur is None:
+        return True
+    return orig[0] == cur[0] and abs(orig[1] - cur[1]) < 0.05
+
+
 def stop_wechat(confirm_kill, log=print, grace_timeout=20) -> dict:
     """要求备份前微信完全退出。
 
     confirm_kill: 回调 (pids) -> bool。None 或返回 False 都视为未授权 →
     BackupAborted（提示用户手动退出或显式允许）。
-    优雅退出优先：Windows taskkill（无 /F，发 WM_CLOSE）、macOS SIGTERM；
-    grace_timeout 秒后仍存活才升级强杀，并在返回值里标记 forced。
+    优雅退出优先：Windows taskkill（无 /F，发 WM_CLOSE）、macOS/Linux
+    SIGTERM；grace_timeout 秒后仍存活才升级强杀，并在返回值里标记 forced。
+
+    每一轮都重新 find_wechat_pids() 并核对（进程名, create_time）：PID 被
+    其它进程复用不算残留；期间微信重启/冒出未授权的新进程立即中止，绝不
+    误杀确认范围外的 PID。全程禁止非 Windows 调 taskkill。
     """
-    pids = find_wechat_pids()
+    pids = [int(p) for p in _find_wechat_pids()]
     if not pids:
         return {"was_running": False, "killed": False, "forced": False,
                 "pids": []}
@@ -77,47 +119,67 @@ def stop_wechat(confirm_kill, log=print, grace_timeout=20) -> dict:
         raise BackupAborted(
             "微信正在运行，备份要求先完全退出微信。"
             "请手动退出后重试，或显式允许 SIWX 终止它。")
+    original = set(pids)
+    identities = {pid: _proc_identity(pid) for pid in pids}
     log(f"[backup] 请求微信优雅退出 (pids={pids})")
-    if platform.system() == "Windows":
-        for pid in pids:
-            subprocess.run(["taskkill", "/PID", str(pid)],
-                           capture_output=True)
-    else:
-        import signal
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
 
-    def alive():
-        return [p for p in pids if psutil.pid_exists(p)]
+    def kill_pid(pid: int, force: bool) -> None:
+        # 杀前复核身份：PID 可能已被系统复用给其它进程（甚至新微信实例）
+        if not _same_instance(identities.get(pid), _proc_identity(pid)):
+            return
+        if platform.system() == "Windows":
+            args = ["taskkill"] + (["/F"] if force else []) + ["/PID", str(pid)]
+            try:
+                subprocess.run(args, capture_output=True, timeout=10)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                _slog.detailed(
+                    "backup",
+                    f"taskkill {'强杀' if force else '退出'}失败 pid={pid}: {e}")
+        else:
+            import signal
+            try:
+                os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+            except OSError:
+                pass  # 已自行退出/无权限：交给下面复核兜底
+
+    for pid in pids:
+        kill_pid(pid, False)
 
     forced = False
     t0 = time.time()
-    while alive():
-        if time.time() - t0 > grace_timeout:
+    t_force = None
+    while True:
+        current = [int(p) for p in _find_wechat_pids()]
+        alive_orig, unexpected = [], []
+        for pid in current:
+            orig = identities.get(pid)
+            cur = _proc_identity(pid)
+            if pid in original:
+                if (orig is not None and cur is not None
+                        and not _same_instance(orig, cur)):
+                    if cur[0] != orig[0]:
+                        continue    # PID 被非微信进程复用：原微信实例已退出
+                    unexpected.append(pid)    # 同 PID 的新微信实例（重启）
+                else:
+                    alive_orig.append(pid)
+            else:
+                unexpected.append(pid)        # 新出现的未授权微信进程
+        if unexpected:
+            raise BackupAborted(
+                f"检测到微信重启或新进程 (pids={unexpected})，备份中止，"
+                "请重新确认后再试")
+        if not alive_orig:
+            break    # 已确认无任何微信进程残留
+        now = time.time()
+        if not forced and now - t0 > grace_timeout:
             log("[backup] 优雅退出超时，升级强制终止")
             forced = True
-            if platform.system() == "Windows":
-                for pid in alive():
-                    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                                   capture_output=True)
-            else:
-                import signal
-                for pid in alive():
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-            t1 = time.time()
-            while alive() and time.time() - t1 < 5:
-                time.sleep(0.3)
-            break
-        time.sleep(0.5)
-    left = alive()
-    if left:
-        raise BackupAborted(f"无法终止微信进程 (pids={left})，备份中止")
+            t_force = now
+            for pid in alive_orig:
+                kill_pid(pid, True)
+        elif forced and t_force is not None and now - t_force > 5:
+            raise BackupAborted(f"无法终止微信进程 (pids={alive_orig})，备份中止")
+        time.sleep(0.3 if forced else 0.5)
     log("[backup] 微信已退出" + ("（强制）" if forced else "（优雅）"))
     return {"was_running": True, "killed": True, "forced": forced, "pids": pids}
 
@@ -253,7 +315,7 @@ def build_selective_plain(msg_shards, session_db, contact_db, chats,
             for u, s in c.execute("SELECT user_name, is_session FROM Name2Id"):
                 _sender_meta.setdefault(u, s)
         except sqlite3.Error:
-            pass
+            pass  # 分片缺 Name2Id 表就跳过该来源，发送者元数据允许缺省
         finally:
             c.close()
 
@@ -282,7 +344,7 @@ def build_selective_plain(msg_shards, session_db, contact_db, chats,
                     try:
                         _clone_ddl(sc, tbl, om)  # 首个分片建表+索引，后续同表已存在则跳过
                     except sqlite3.OperationalError:
-                        pass
+                        pass  # 目标库已有同表（后续分片）：直接续写
                     where, params = _filter_sql(types, start, end)
                     shard_cache = {}
                     for row in sc.execute(
@@ -323,7 +385,7 @@ def build_selective_plain(msg_shards, session_db, contact_db, chats,
         try:
             om.execute("ROLLBACK")
         except sqlite3.Error:
-            pass
+            pass  # 回滚失败不再添乱：原异常照常上抛
         raise
     finally:
         om.close()
@@ -369,7 +431,7 @@ def build_selective_plain(msg_shards, session_db, contact_db, chats,
                 try:
                     _clone_ddl(src, t, oc)
                 except (ValueError, sqlite3.Error):
-                    pass
+                    pass  # 源库没这张表 / 目标库已存在：跳过建表继续拷贝
 
             def copy_where(table, where, params):
                 try:
@@ -413,7 +475,7 @@ def build_selective_plain(msg_shards, session_db, contact_db, chats,
 
 
 def _resolve_account(account, store, log=print) -> tuple:
-    dirs = find_wechat_data_dirs()
+    dirs = _find_wechat_data_dirs()
     if not dirs:
         raise BackupAborted("未找到微信数据目录")
     if account:
@@ -469,6 +531,21 @@ def _resolve_account(account, store, log=print) -> tuple:
     return wxid, db_dir
 
 
+def _verify_plain_db(path: Path, rel: str) -> None:
+    """解密明文库完整性校验（打包前拦截损坏/半页库）。"""
+    try:
+        conn = sqlite3.connect(str(path))
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        raise BackupAborted(f"解密明文库校验失败 {rel}: {e}") from e
+    if not rows or rows[0][0] != "ok" or len(rows) > 1:
+        detail = "; ".join(str(r[0]) for r in rows[:3])
+        raise BackupAborted(f"解密明文库完整性校验失败 {rel}: {detail}")
+
+
 def run_backup(password: str, mode: str = "full",
                chats=None, types=None, start=None, end=None,
                account=None, out=None,
@@ -490,7 +567,7 @@ def run_backup(password: str, mode: str = "full",
         raise BackupAborted(f"账号 {wxid[:3]}*** 没有可备份的数据库文件")
     missing = [e for e in entries if e.salt_hex not in store]
     if missing:
-        pids = find_wechat_pids()
+        pids = _find_wechat_pids()
         if platform.system() != "Windows":
             raise BackupAborted(
                 f"密钥缺失 {len(missing)}/{len(entries)} 个库。macOS 请先在控制台"
@@ -525,6 +602,16 @@ def run_backup(password: str, mode: str = "full",
 
     prog(4, "检查微信进程…")
     stop = stop_wechat(confirm_kill, log)
+    # 微信退出后重新收集库清单：优雅退出可能 checkpoint/合并 -wal 或新建
+    # 文件，杀前拿到的清单可能过期；新出现的库同样必须有密钥才能打包
+    entries = collect_db_files(db_dir)
+    if not entries:
+        raise BackupAborted(f"账号 {wxid[:3]}*** 退出后没有可备份的数据库文件")
+    missing = [e for e in entries if e.salt_hex not in store]
+    if missing:
+        raise BackupAborted(
+            f"微信退出后出现 {len(missing)}/{len(entries)} 个缺密钥的库——"
+            "请重新开始备份（必要时保持微信登录以提取密钥）")
     wals = wal_residuals(db_dir)
     if wals:
         log(f"[backup] ▲ 残留 {len(wals)} 个非空 -wal（强制退出未 checkpoint），"
@@ -548,6 +635,7 @@ def run_backup(password: str, mode: str = "full",
             dest.parent.mkdir(parents=True, exist_ok=True)
             decrypt_database(e.path, dest,
                              bytes.fromhex(store[e.salt_hex]["key"]))
+            _verify_plain_db(dest, rel)
 
         if mode == "full":
             prog(8, f"解密全部 {len(entries)} 个库…")

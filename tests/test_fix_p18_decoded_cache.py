@@ -24,7 +24,7 @@ from urllib.parse import quote as urlquote
 
 from tests._base import IsolatedRootCase
 
-from siwx import api_chat
+from siwx import chat_store
 
 ACCOUNT = "wxid_test"
 CHAT = "wxid_friend"
@@ -56,10 +56,10 @@ def _make_db(path: Path, rows, start_ts=1_700_000_000) -> Path:
 
 
 def _clear_decoded():
-    with api_chat._DECODED_CACHE_LOCK:
-        api_chat._DECODED_CACHE.clear()
-        api_chat._DECODED_CACHE_SIZES.clear()
-        api_chat._DECODED_CACHE_BYTES = 0
+    with chat_store._DECODED_CACHE_LOCK:
+        chat_store._DECODED_CACHE.clear()
+        chat_store._DECODED_CACHE_SIZES.clear()
+        chat_store._DECODED_CACHE_BYTES = 0
 
 
 class TestDegradedShardCache(IsolatedRootCase):
@@ -78,7 +78,7 @@ class TestDegradedShardCache(IsolatedRootCase):
         rows = [(i, 1, f"消息内容{i}", b"P" * 4000) for i in range(1, 9)]
         db = _make_db(Path(self.tmp) / "output" / ACCOUNT
                       / "message" / "message_0.db", rows)
-        real_decode = api_chat._decode_content
+        real_decode = chat_store._decode_content
         calls = {"n": 0}
 
         def counting(content):
@@ -87,9 +87,9 @@ class TestDegradedShardCache(IsolatedRootCase):
 
         # 预算取值：全文估算 ≈ 8 × (4000 + 文本/开销) ≈ 35KB > 20KB，
         # 降级条目（文本列 + 小写列，无 packed）≈ 4KB < 20KB
-        with mock.patch.object(api_chat, "_DECODED_CACHE_MAX_BYTES", 20_000), \
-                mock.patch.object(api_chat, "_decode_content", counting):
-            mode, rows1, lows = api_chat._decoded_shard(db, TABLE)
+        with mock.patch.object(chat_store, "_DECODED_CACHE_MAX_BYTES", 20_000), \
+                mock.patch.object(chat_store, "_decode_content", counting):
+            mode, rows1, lows = chat_store._decoded_shard(db, TABLE)
             self.assertEqual(mode, "textonly")
             self.assertEqual(calls["n"], 8, "首次必须逐行解码一次")
             self.assertEqual(len(rows1), 8)
@@ -100,13 +100,13 @@ class TestDegradedShardCache(IsolatedRootCase):
             self.assertEqual(len(lows), len(rows1))
             for r, low in zip(rows1, lows):
                 self.assertEqual(low, (r[6] or "").lower())
-            with api_chat._DECODED_CACHE_LOCK:
-                entries = list(api_chat._DECODED_CACHE.values())
+            with chat_store._DECODED_CACHE_LOCK:
+                entries = list(chat_store._DECODED_CACHE.values())
             self.assertEqual(len(entries), 1)
-            self.assertIsInstance(entries[0], api_chat._TextOnlyShard)
+            self.assertIsInstance(entries[0], chat_store._TextOnlyShard)
 
             # 第二次读取：命中降级缓存，零重复解码，返回同一缓存条目
-            mode2, rows2, lows2 = api_chat._decoded_shard(db, TABLE)
+            mode2, rows2, lows2 = chat_store._decoded_shard(db, TABLE)
             self.assertEqual(mode2, "textonly")
             self.assertEqual(calls["n"], 8, "第二次不得重复解码")
             self.assertIs(rows2, rows1, "应命中同一缓存对象")
@@ -116,7 +116,7 @@ class TestDegradedShardCache(IsolatedRootCase):
         rows = [(i, 1, f"内容{i}", b"P" * 10) for i in range(1, 4)]
         db = _make_db(Path(self.tmp) / "output" / ACCOUNT
                       / "message" / "message_0.db", rows)
-        mode, cached, lows = api_chat._decoded_shard(db, TABLE)
+        mode, cached, lows = chat_store._decoded_shard(db, TABLE)
         self.assertEqual(mode, "full")
         self.assertIsNone(lows, "预算内分片不做小写列的额外内存开销")
         self.assertTrue(all(r[7] == b"P" * 10 for r in cached),
@@ -126,11 +126,11 @@ class TestDegradedShardCache(IsolatedRootCase):
         db = _make_db(Path(self.tmp) / "output" / ACCOUNT
                       / "message" / "message_0.db",
                       [(1, 1, "hi", b"P")])
-        api_chat._decoded_shard(db, TABLE)
-        with api_chat._DECODED_CACHE_LOCK:
-            sig = next(iter(api_chat._DECODED_CACHE))
+        chat_store._decoded_shard(db, TABLE)
+        with chat_store._DECODED_CACHE_LOCK:
+            sig = next(iter(chat_store._DECODED_CACHE))
         self.assertEqual(len(sig), 5, "签名应为 (库, mtime, size, 表, 版本) 5 元组")
-        self.assertEqual(sig[-1], api_chat._DECODED_CACHE_VERSION,
+        self.assertEqual(sig[-1], chat_store._DECODED_CACHE_VERSION,
                          "结构版本必须拼进签名，升级后旧条目不可误读")
 
     def test_refetch_packed_returns_original_blobs(self):
@@ -138,7 +138,7 @@ class TestDegradedShardCache(IsolatedRootCase):
         db = _make_db(Path(self.tmp) / "output" / ACCOUNT
                       / "message" / "message_0.db",
                       [(1, 1, "文本", packed), (3, 1, "文本2", None)])
-        out = api_chat._refetch_packed(db, TABLE, [1, 3, 999])
+        out = chat_store._refetch_packed(db, TABLE, [1, 3, 999])
         self.assertEqual(out[(str(db), 1)], packed)
         self.assertIsNone(out[(str(db), 3)], "库里本就没有 packed 的行取回 None")
         self.assertNotIn((str(db), 999), out, "不存在的行不编造结果")
@@ -175,30 +175,30 @@ class TestDegradedSearchViaApi(IsolatedRootCase):
         self.assertEqual(resp.status_code, 200)
         json_full = resp.get_json()
         self.assertEqual(json_full["total"], 1)
-        with api_chat._DECODED_CACHE_LOCK:
-            size_full = sum(api_chat._DECODED_CACHE_SIZES.values())
+        with chat_store._DECODED_CACHE_LOCK:
+            size_full = sum(chat_store._DECODED_CACHE_SIZES.values())
         _clear_decoded()
 
         # ② 预算收缩到全文估算的 70%：全文条目必超 → 降级条目
         #    （无 packed）远小于预算，必定可缓存
         budget = max(1, int(size_full * 0.7))
-        real_decode = api_chat._decode_content
+        real_decode = chat_store._decode_content
         calls = {"n": 0}
 
         def counting(content):
             calls["n"] += 1
             return real_decode(content)
 
-        with mock.patch.object(api_chat, "_DECODED_CACHE_MAX_BYTES", budget), \
-                mock.patch.object(api_chat, "_decode_content", counting):
+        with mock.patch.object(chat_store, "_DECODED_CACHE_MAX_BYTES", budget), \
+                mock.patch.object(chat_store, "_decode_content", counting):
             resp1 = self.client.get(self.url)
             self.assertEqual(resp1.status_code, 200)
             n1 = calls["n"]
             self.assertGreater(n1, 0, "首次搜索应触发全量解码")
-            with api_chat._DECODED_CACHE_LOCK:
-                entries = list(api_chat._DECODED_CACHE.values())
+            with chat_store._DECODED_CACHE_LOCK:
+                entries = list(chat_store._DECODED_CACHE.values())
             self.assertTrue(entries and
-                            all(isinstance(e, api_chat._TextOnlyShard)
+                            all(isinstance(e, chat_store._TextOnlyShard)
                                 for e in entries),
                             "超预算分片应缓存为降级条目")
             resp2 = self.client.get(self.url)

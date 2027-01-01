@@ -32,9 +32,19 @@ MAGIC = b"SIWXPAK1"
 MANIFEST_AAD = b"SIWXPAK1-manifest"
 FORMAT_VERSION = 1
 FRAME_SIZE = 4 * 1024 * 1024
+MIN_FRAME_SIZE = 1024
+MAX_FRAME_SIZE = 64 * 1024 * 1024
+MAX_FILES = 20000
+MAX_HEADER_LEN = 1 << 20
+MAX_MANIFEST_LEN = 1 << 26
 IV_SZ = 12
 TAG_SZ = 16
 DEFAULT_KDF = {"alg": "scrypt", "n": 1 << 15, "r": 8, "p": 1}
+
+# Windows 保留设备名（任意大小写；带任意扩展名同样保留，如 CON.txt）
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+_WIN_RESERVED |= {f"COM{i}" for i in range(1, 10)}
+_WIN_RESERVED |= {f"LPT{i}" for i in range(1, 10)}
 
 
 class PackError(Exception):
@@ -49,10 +59,28 @@ def check_rel(rel: str) -> str:
     """载荷相对路径白名单化：统一分隔符、拒绝绝对路径/上跳/盘符。
 
     读包侧必须过这一关（manifest 虽加密，但防的是被篡改包的路径注入）。
+    额外拒绝 Windows 语义下的危险路径段：含冒号（盘符/ADS，如 C:/evil.db）、
+    空段（a//b）、"."/".."、结尾点或空格（Windows 会静默剥离）、保留设备名。
     """
-    r = str(rel or "").replace("\\", "/").strip("/")
-    if not r or r.startswith(".") or ".." in r.split("/"):
+    if not isinstance(rel, str) or not rel:
         raise PackError(f"非法载荷路径: {rel!r}")
+    raw = rel.replace("\\", "/")
+    if raw.startswith("/"):
+        raise PackError(f"非法载荷路径（绝对路径）: {rel!r}")
+    parts = raw.split("/")
+    for seg in parts:
+        if not seg:
+            raise PackError(f"非法载荷路径（空路径段）: {rel!r}")
+        if seg in (".", "..") or seg.endswith(".") or seg.endswith(" "):
+            raise PackError(f"非法载荷路径（相对段/结尾点或空格）: {rel!r}")
+        if ":" in seg:
+            raise PackError(f"非法载荷路径（含冒号/盘符）: {rel!r}")
+        if any(ord(ch) < 32 for ch in seg):
+            raise PackError(f"非法载荷路径（控制字符）: {rel!r}")
+        base = seg.split(".", 1)[0].rstrip(" ").upper()
+        if base in _WIN_RESERVED:
+            raise PackError(f"非法载荷路径（Windows 保留设备名）: {rel!r}")
+    r = "/".join(parts)
     if len(r) > 1 and r[1] == ":":
         raise PackError(f"非法载荷路径（盘符）: {rel!r}")
     return r
@@ -93,6 +121,9 @@ def write_pack(path, password: str, files, meta: dict, progress=None) -> dict:
     if not isinstance(password, str) or len(password) < 8:
         raise PackError("密码至少 8 位（严格模式）")
 
+    files = list(files)
+    if len(files) > MAX_FILES:
+        raise PackError(f"文件数超出上限: {len(files)}")
     entries = []
     total = 0
     for rel, src in files:
@@ -155,6 +186,8 @@ def write_pack(path, password: str, files, meta: dict, progress=None) -> dict:
                 fidx += 1
             if fidx != n_frames:
                 raise PackError(f"帧数不一致 {fidx} != {n_frames}（内部错误）")
+            fout.flush()
+            os.fsync(fout.fileno())    # 原子替换前确保临时包已落盘
         os.replace(tmp, dst)
         tmp = None
         if progress:
@@ -175,10 +208,23 @@ def peek_pack(path) -> dict:
         magic = f.read(8)
         if magic != MAGIC:
             raise PackError("不是 SIWXPAK1 包（magic 不符）")
-        ver, hlen = struct.unpack("<HI", f.read(6))
+        hb = f.read(6)
+        if len(hb) != 6:
+            raise PackError("包头部被截断")
+        ver, hlen = struct.unpack("<HI", hb)
         if ver != FORMAT_VERSION:
             raise PackError(f"不支持的包格式版本: {ver}")
-        header = json.loads(f.read(hlen).decode("utf-8"))
+        if not (0 < hlen <= MAX_HEADER_LEN):
+            raise PackError(f"头部长度非法: {hlen}")
+        raw_header = f.read(hlen)
+        if len(raw_header) != hlen:
+            raise PackError("包头部被截断")
+        try:
+            header = json.loads(raw_header.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise PackError(f"头部 JSON 非法: {e}") from None
+    if not isinstance(header, dict):
+        raise PackError("头部 JSON 非法")
     return {"format": ver, "kdf": header.get("kdf"),
             "cipher": header.get("cipher")}
 
@@ -194,30 +240,91 @@ def read_pack(path, password: str, dest_dir, progress=None) -> dict:
         magic = f.read(8)
         if magic != MAGIC:
             raise PackError("不是 SIWXPAK1 包（magic 不符）")
-        ver, hlen = struct.unpack("<HI", f.read(6))
+        hb = f.read(6)
+        if len(hb) != 6:
+            raise PackError("包头部被截断")
+        ver, hlen = struct.unpack("<HI", hb)
         if ver != FORMAT_VERSION:
             raise PackError(f"不支持的包格式版本: {ver}")
-        header = json.loads(f.read(hlen).decode("utf-8"))
-        frame_size = int(header["cipher"]["frame_size"])
+        if not (0 < hlen <= MAX_HEADER_LEN):
+            raise PackError(f"头部长度非法: {hlen}")
+        raw_header = f.read(hlen)
+        if len(raw_header) != hlen:
+            raise PackError("包头部被截断")
+        try:
+            header = json.loads(raw_header.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise PackError(f"头部 JSON 非法: {e}") from None
+        if not isinstance(header, dict):
+            raise PackError("头部 JSON 非法")
+        cipher = header.get("cipher")
+        kdf = header.get("kdf")
+        if not isinstance(cipher, dict) or not isinstance(kdf, dict):
+            raise PackError("头部缺少 cipher/kdf")
+        frame_size = cipher.get("frame_size")
+        if (isinstance(frame_size, bool) or not isinstance(frame_size, int)
+                or not (MIN_FRAME_SIZE <= frame_size <= MAX_FRAME_SIZE)):
+            raise PackError(f"frame_size 非法: {frame_size!r}")
 
         iv = f.read(IV_SZ)
-        (mlen,) = struct.unpack("<I", f.read(4))
-        if not (0 < mlen <= (1 << 26)):
+        mlen_b = f.read(4)
+        if len(iv) != IV_SZ or len(mlen_b) != 4:
+            raise PackError("manifest 头部被截断")
+        (mlen,) = struct.unpack("<I", mlen_b)
+        if not (0 < mlen <= MAX_MANIFEST_LEN):
             raise PackError(f"manifest 长度非法: {mlen}")
         blob = f.read(mlen)
         if len(blob) != mlen:
             raise PackError("manifest 被截断")
-        key = derive_key(password, bytes.fromhex(header["kdf"]["salt"]),
-                         header["kdf"])
+        try:
+            salt = bytes.fromhex(kdf["salt"])
+        except (KeyError, TypeError, ValueError):
+            raise PackError("KDF salt 缺失/非法") from None
+        key = derive_key(password, salt, kdf)
         c = AES.new(key, AES.MODE_GCM, nonce=iv, mac_len=TAG_SZ)
         c.update(MANIFEST_AAD)
         try:
             manifest_b = c.decrypt_and_verify(blob[:-TAG_SZ], blob[-TAG_SZ:])
         except ValueError:
             raise PackPasswordError("密码错误（或 manifest 已损坏）") from None
-        manifest = json.loads(manifest_b.decode("utf-8"))
+        try:
+            manifest = json.loads(manifest_b.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise PackError(f"manifest JSON 非法: {e}") from None
+        if not isinstance(manifest, dict):
+            raise PackError("manifest 非法")
 
-        total = int(manifest["payload_len"])
+        total = manifest.get("payload_len")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise PackError(f"payload_len 非法: {total!r}")
+        files_ent = manifest.get("files")
+        if not isinstance(files_ent, list):
+            raise PackError("manifest.files 缺失/非法")
+        if len(files_ent) > MAX_FILES:
+            raise PackError(f"文件数超出上限: {len(files_ent)}")
+        parsed = []
+        total_files = 0
+        for ent in files_ent:
+            if not isinstance(ent, dict):
+                raise PackError("manifest.files 条目非法")
+            rel = check_rel(ent.get("rel"))
+            size = ent.get("size")
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise PackError(f"文件大小非法: {rel!r}")
+            sha = ent.get("sha256")
+            if not isinstance(sha, str) or len(sha) != 64:
+                raise PackError(f"文件校验值非法: {rel!r}")
+            try:
+                int(sha, 16)
+            except ValueError:
+                raise PackError(f"文件校验值非法: {rel!r}") from None
+            parsed.append((rel, size, sha))
+            total_files += size
+        if total_files != total:
+            raise PackError(
+                f"payload_len 与文件大小之和不符: {total} != {total_files}")
+        dest_root = dest.resolve()
+
         n_frames = (total + frame_size - 1) // frame_size
         state = {"buf": bytearray()}
         fidx = 0
@@ -252,12 +359,16 @@ def read_pack(path, password: str, dest_dir, progress=None) -> dict:
             return out
 
         done = 0
-        for ent in manifest["files"]:
-            rel = check_rel(ent["rel"])
-            out_file = dest / Path(*rel.split("/"))
+        for rel, fsize, sha in parsed:
+            out_file = (dest_root / Path(*rel.split("/"))).resolve()
+            # 落盘前强制兜底：解析后仍须在目标目录内（防符号链接/路径注入）
+            try:
+                out_file.relative_to(dest_root)
+            except ValueError:
+                raise PackError(f"载荷路径越界: {rel!r}") from None
             out_file.parent.mkdir(parents=True, exist_ok=True)
             h = hashlib.sha256()
-            left = int(ent["size"])
+            left = fsize
             fd, tmp_name = tempfile.mkstemp(prefix=out_file.name + ".",
                                             suffix=".part", dir=out_file.parent)
             os.close(fd)
@@ -269,7 +380,9 @@ def read_pack(path, password: str, dest_dir, progress=None) -> dict:
                         h.update(chunk)
                         fo.write(chunk)
                         left -= len(chunk)
-                if h.hexdigest() != ent["sha256"]:
+                    fo.flush()
+                    os.fsync(fo.fileno())   # 原子替换前确保临时文件落盘
+                if h.hexdigest() != sha:
                     raise PackError(f"文件对账失败: {rel}")
                 os.replace(tmp, out_file)
                 tmp = None
@@ -278,11 +391,11 @@ def read_pack(path, password: str, dest_dir, progress=None) -> dict:
                     try:
                         tmp.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        pass  # 清理失败只留 .part 半成品，由系统/后续清理
             done += 1
             if progress:
-                progress(done * 100 // len(manifest["files"]),
-                         f"已还原 {done}/{len(manifest['files'])}")
+                progress(done * 100 // max(1, len(parsed)),
+                         f"已还原 {done}/{len(parsed)}")
         if f.read(1):
             raise PackError("包尾部有多余数据")
         if fidx != n_frames or state["buf"]:

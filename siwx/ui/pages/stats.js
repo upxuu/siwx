@@ -1,5 +1,6 @@
 /* 聊天统计页 —— 账号来自全局账号卡（SX.getAccount），本页不再自选 */
-import { createDropdown, createDatePicker } from '/widgets.js?v=2026100601';
+/* widgets.js 是 ESM：静态 import 语法插不了模板串，改用动态 import 带缓存戳 */
+const { createDropdown, createDatePicker } = await import(`/widgets.js?v=${SX.uiVersion}`);
 
 const { esc, fmtDate, fetchJSON, getAccount, go, toast } = window.SX;
 
@@ -13,9 +14,21 @@ let pendingLoad = 0;             // busy 期间用户又改了筛选：0 无 / 1
 let rangeDrop = null;
 let startPick = null;
 let endPick = null;
+let epoch = 0;                   // 页面代际：每次 init 递增，destroy 先递增再清理
 
-/* 页面存活哨兵：切页后仍在飞的异步回调就此止步 */
-function gone() { return !document.getElementById('st-body'); }
+/* 页面存活哨兵：切页/重新 init 后仍在飞的异步回调就此止步 */
+function gone(ep) { return ep !== epoch || !document.getElementById('st-body'); }
+
+function resetState() {
+  if (rangeDrop) { rangeDrop.destroy(); rangeDrop = null; }
+  if (startPick) { startPick.destroy(); startPick = null; }
+  if (endPick) { endPick.destroy(); endPick = null; }
+  account = null;
+  lastData = null;
+  busy = false;
+  pendingLoad = 0;
+  animQueue.length = 0;
+}
 
 /* ── SVG 小工具 ─────────────────────────────────────────── */
 function svg(w, h, inner, cls) {
@@ -169,10 +182,10 @@ function hourBars(hours) {
       text-anchor="middle" style="font-size:10.5px">${String(i).padStart(2, '0')}</text>`
   )).join('');
 
-  const px = padL + step * peak + step / 2;
-  const peakH = (hours[peak] / max) * ih;
-  const mark = `<text x="${px.toFixed(1)}" y="${(padT + ih - peakH - 7).toFixed(1)}"
-    text-anchor="middle" class="lbl" style="font-size:11px">峰值 ${String(peak).padStart(2, '0')}:00</text>`;
+  const mark = peak >= 0
+    ? `<text x="${(padL + step * peak + step / 2).toFixed(1)}" y="${(padT + ih - (hours[peak] / max) * ih - 7).toFixed(1)}"
+    text-anchor="middle" class="lbl" style="font-size:11px">峰值 ${String(peak).padStart(2, '0')}:00</text>`
+    : '';
 
   return svg(W, H,
     grid + yl +
@@ -312,7 +325,9 @@ function startAnimations() {
     const unit = (raw.match(/[^\d.,]+/) || [''])[0];
     n.textContent = '0' + unit;
     animVar(n, 'opacity', '1', '1', 0);
-    countUp(n, target, i * 60, raw.includes('.'), unit);
+    // 环图中心总数与首张卡片（消息总数）同步 0ms 起跑，避免动画期间数值短暂不一致
+    const delay = n.classList.contains('st-donut-val') ? 0 : i * 60;
+    countUp(n, target, delay, raw.includes('.'), unit);
   });
 
   flushAnim();
@@ -325,6 +340,10 @@ function countUp(node, target, delay, keepDecimal, unit) {
   const fmt = (v) => (keepDecimal
     ? v.toLocaleString('zh-CN', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
     : Math.round(v).toLocaleString('zh-CN')) + suffix;
+  if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    node.textContent = fmt(target);
+    return;
+  }
   setTimeout(() => {
     if (!node.isConnected) return;
     let t0 = null;
@@ -381,6 +400,7 @@ function setEmpty(show, html) {
 
 async function load(force) {
   if (!account) return;
+  const ep = epoch;
   if (busy) {                     // 加载中改筛选：记下来，本轮结束后补跑
     pendingLoad = Math.max(pendingLoad, force ? 2 : 1);
     return;
@@ -409,24 +429,25 @@ async function load(force) {
 
   try {
     const d = await fetchJSON(`/api/stats/overview?${qs}`);
-    if (gone()) return;
+    if (gone(ep)) return;
     lastData = d;
     setEmpty(false);
     render(d);
   } catch (e) {
-    if (gone()) return;
+    if (gone(ep)) return;
     // 失败时保留上次成功的数据，避免整页被清空
     if (lastData) {
       const m = el('st-meta');
       if (m) m.textContent = '';
       setEmpty(true, `<div class="st-err">统计失败：${esc(e.message)}（下方为上次结果）</div>`);
     } else {
-      if (body) body.innerHTML = '';
+      if (body) body.replaceChildren();
       setEmpty(true, `<div class="st-err">统计失败：${esc(e.message)}</div>
         <div class="st-retry"><button class="btn" id="st-retry" type="button">重试</button></div>`);
-      el('st-retry')?.addEventListener('click', () => load(true));
+      el('st-retry')?.addEventListener('click', () => { if (ep === epoch) load(true); });
     }
   } finally {
+    if (ep !== epoch) return;     // 旧代际：不碰新一代的 busy / 按钮状态
     busy = false;
     if (rf) rf.disabled = false;
     if (pendingLoad) {
@@ -455,7 +476,10 @@ function syncCustomVisible() {
   return on;
 }
 
-async function init() {
+async function init(ctx) {
+  epoch++;
+  const ep = epoch;
+  resetState();
   account = getAccount();
   if (!account) {
     setEmpty(true, '还没有解密产物。<br><br><button class="btn btn-primary" id="st-go-guide" type="button">去添加账号</button>');
@@ -497,13 +521,19 @@ async function init() {
 
     syncCustomVisible();
     await load(false);
+    if (ep !== epoch) return;
   } catch (e) {
-    if (gone()) return;
-    if (body) body.innerHTML = '';
+    if (gone(ep)) return;
+    if (body) body.replaceChildren();
     setEmpty(true, `<div class="st-err">加载失败：${esc(e.message)}</div>`);
   } finally {
-    if (rf) rf.disabled = false;
+    if (ep === epoch && rf) rf.disabled = false;
   }
+}
+
+export function destroy() {
+  epoch++;                       // 先作废旧代际，再清理视图与控件
+  resetState();
 }
 
 export { init };

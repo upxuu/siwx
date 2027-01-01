@@ -21,9 +21,12 @@ let card = null;
 let body = null;
 let onCloseCb = null;
 let disclaimerVersion = '';
+let localDisclaimerVersion = '';
+let getDisclaimerVersion = null;
 let closable = false;
 let state = null;
 let escHandler = null;
+let jobStop = null;         // startJob 返回的停止句柄：关闭向导/切屏时停止在飞轮询
 
 function chipBar() {
   const labels = state.mode === 'first'
@@ -72,29 +75,52 @@ function showDisclaimer() {
     body.querySelector('.card').appendChild(back);
   });
   agree.addEventListener('click', () => {
-    if (disclaimerVersion) localStorage.setItem('siwx-disclaimer-ack', disclaimerVersion);
+    const ver = shownDisclaimerVersion || (typeof getDisclaimerVersion === 'function' ? getDisclaimerVersion() : '') || disclaimerVersion;
+    if (ver) localStorage.setItem('siwx-disclaimer-ack', ver);
     localStorage.setItem('siwx-disclaimer-ack-ts', String(Date.now()));   // 前端留痕：确认时间戳
     showAccounts();
   });
 }
 
+let shownDisclaimerVersion = '';
+
 /* 声明全文加载（初始 + 失败重试共用）。加载失败必须保持「同意」禁用：
-   条款一行未展示就允许确认属 fail-open，确认动作与「已阅读」完全脱钩。 */
+   条款一行未展示就允许确认属 fail-open，确认动作与「已阅读」完全脱钩。
+   与 app.js 保持一致：有远端版本时优先拉远端净化文本，回落本地则记录本地版本。 */
 function loadDisclaimerText(disc, agree) {
-  fetch(`/pages/disclaimer.html?v=${Date.now()}`)
-    .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); })
-    .then(html => {
-      if (!body.contains(disc)) return;      // 向导已切屏/关闭
-      disc.innerHTML = html;
-      agree.disabled = false;
-      agree.textContent = '我已阅读并同意 →';
-    })
-    .catch(e => {
-      if (!body.contains(disc)) return;
-      disc.innerHTML = `<div class="empty">免责声明加载失败：${esc(e.message)}<br>请检查后端服务后重试。</div>`;
-      const retry = document.createElement('button');
-      retry.className = 'btn btn-sm';
-      retry.textContent = '重新加载声明';
+  shownDisclaimerVersion = '';
+  const remote = localStorage.getItem('siwx-legal-remote-version');
+  const ver = (typeof getDisclaimerVersion === 'function' ? getDisclaimerVersion() : '') || disclaimerVersion;
+  const sources = [];
+  if (remote && remote === ver) {
+    sources.push({ url: `/api/legal/text?v=${encodeURIComponent(remote)}`, ver: remote });
+  }
+  sources.push({ url: `/pages/disclaimer.html?v=${SX.uiVersion}`, ver: localDisclaimerVersion || disclaimerVersion });
+
+  (async () => {
+    let lastErr = null;
+    for (const src of sources) {
+      try {
+        const r = await fetch(src.url);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const html = await r.text();
+        if (!body.contains(disc)) return;      // 向导已切屏/关闭
+        disc.innerHTML = html;
+        shownDisclaimerVersion = src.ver;
+        agree.disabled = false;
+        agree.textContent = '我已阅读并同意 →';
+        return;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('声明加载失败');
+  })().catch(e => {
+    if (!body.contains(disc)) return;
+    disc.innerHTML = `<div class="empty">免责声明加载失败：${esc(e.message)}<br>请检查后端服务后重试。</div>`;
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-sm';
+    retry.textContent = '重新加载声明';
       retry.style.marginTop = '8px';
       retry.addEventListener('click', () => {
         disc.innerHTML = '加载声明…';
@@ -107,7 +133,7 @@ function loadDisclaimerText(disc, agree) {
 /* ── 账号列表（向导 / 设置页共用的徽标逻辑）──────────────────── */
 function badge(cached, total) {
   if (!total) return '<span class="badge badge-none">无数据</span>';
-  if (cached >= total) return `<span class="badge badge-full">缓存 ✓ ${cached}/${total}</span>`;
+  if (cached >= total) return `<span class="badge badge-full">${SX.icon('ok', 11)} 缓存 ${cached}/${total}</span>`;
   if (cached > 0) return `<span class="badge badge-part">缓存 ${cached}/${total}</span>`;
   return '<span class="badge badge-none">未提取</span>';
 }
@@ -119,7 +145,7 @@ function showAccounts() {
   renderHead();
   body.innerHTML = `
     <h2 class="g-title">选择微信号</h2>
-    <p class="dim g-desc">已列出本机全部数据目录；带「缓存 ✓」的账号之前配置过，重跑也是秒回。</p>
+    <p class="dim g-desc">已列出本机全部数据目录；带「缓存」标记的账号之前配置过，重跑也是秒回。</p>
     <div id="ob-check" class="g-check">正在检测环境…</div>
     <div id="ob-accounts" class="accounts"><div class="empty">检测中…</div></div>
     <div class="ob-manual-entry">
@@ -273,15 +299,20 @@ async function addManualPath() {
   }
 }
 
+/* ── 平台判定（审计 E2）：复用 SX.serverSystem()，浏览器 UA 只在端点失败时兜底 */
+function isMacPlatform() {
+  return SX.serverSystem().then(sys => sys
+    ? sys === 'darwin'
+    : (navigator.platform === 'MacIntel' || String(navigator.platform).includes('Mac')));
+}
+
 /* ── 屏 3：提取并解密 ────────────────────────────────────────── */
 function showExtract() {
   state.screen = 'extract';
   state.offlineConfirmed = false;
   renderHead();
-  const isMac = navigator.platform === 'MacIntel' || navigator.platform.includes('Mac');
   body.innerHTML = `
     <h2 class="g-title">提取密钥并解密</h2>
-    ${isMac ? '<div class="g-macos-hint">macOS 提示：密钥在微信<b>登录期间</b>抓取——若密钥未缓存，请点击「提取并解密」后 <b>60 秒内重新登录微信</b>（完全退出再登录），已登录跑着的微信不会再触发。</div>' : ''}
     <p class="dim g-desc" id="ob-extract-hint"></p>
     <div id="ob-wxwarn" class="ob-warn" hidden>
       <b>未检测到微信进程。</b>提取密钥需要微信正在运行并已登录；也可离线提取（仅使用已缓存的密钥）。
@@ -295,9 +326,18 @@ function showExtract() {
       <button class="btn btn-primary" id="ob-run">提取并解密</button>
       <button class="btn btn-primary hidden" id="ob-finish">完成并进入主界面</button>
     </div>
-    <div id="ob-progress" class="progress hidden"><div class="bar"></div></div>
+    <div id="ob-progress" class="progress indet hidden"><div class="bar"></div></div>
     <div id="ob-log" class="console hidden"></div>
     <div id="ob-result" class="g3-res"></div>`;
+  // 审计 E1/E2：mac 提示文案单一事实源在 SX.macosKeyWindowHint()，平台判定
+  // 读服务端（异步插入，不阻塞本屏渲染）；切屏/关闭后放弃（screen 复查）
+  isMacPlatform().then(mac => {
+    if (!mac || !body || state.screen !== 'extract') return;
+    const h2 = body.querySelector('.g-title');
+    if (h2 && !body.querySelector('.g-macos-hint')) {
+      h2.insertAdjacentHTML('afterend', SX.macosKeyWindowHint());
+    }
+  });
   const hint = body.querySelector('#ob-extract-hint');
   hint.textContent = state.account
     ? `对 ${state.account.wxid} 一键提取密钥并解密${state.account.keys_cached ? `（${state.account.keys_cached}/${state.account.total_salts} 已缓存）` : ''}。请保持微信在线；已有缓存则秒回。`
@@ -342,13 +382,14 @@ function runExtract() {
   finishBtn.classList.add('hidden');
   progress.classList.remove('hidden');
   logBox.classList.remove('hidden');
-  logBox.innerHTML = '';
-  resBox.innerHTML = '';
-  startJob({ mode: 'auto', db_dir: state.account.db_dir },
+  logBox.replaceChildren();
+  resBox.replaceChildren();
+  jobStop = startJob({ mode: 'auto', db_dir: state.account.db_dir },
     // add 模式下可在运行中关闭向导：teardown 后 body/logBox 已解绑，
     // 回调必须整体静默丢弃，否则对 null 调 contains 直接抛 TypeError
     logs => { if (body && logBox && body.contains(logBox)) renderLog(logBox, logs); },
     job => {
+      jobStop = null;
       if (!body || !resBox) return;           // 向导已关闭，回调静默丢弃
       state.running = false;
       progress.classList.add('hidden');
@@ -380,31 +421,31 @@ function runExtract() {
  * 提取成功即配置完成，所以进屏时就写 siwx-setup-done——用户哪怕在本屏
  * 直接关掉标签页，下次启动也不会被重新拉回完整向导（finish 里会再写
  * 一次，幂等）。首次进入主界面后壳层会接着放一轮分步导览（app.js），
- * 侧栏也有常驻「使用导览」入口可重看。 */
+ * 「设置 → 常用」中也有「使用导览」入口可重看。 */
 function showNextSteps() {
   state.screen = 'next';
   if (state.mode === 'first') setSetupDone();
   renderHead();
   const pages = [
-    ['💬', '聊天查看', '浏览已解密的聊天记录，支持搜索与按时间跳转'],
-    ['📦', '导出', '把会话打包成 JSON / Markdown / HTML 等文件——最常用'],
-    ['🌅', '朋友圈', '浏览与导出朋友圈'],
-    ['📊', '聊天统计', '消息量、活跃时段、高频联系人的数据概览'],
-    ['📜', '日志', '每次任务的完整日志，出了问题先来这里看'],
-    ['⚙️', '设置', '自动同步、隐私声明、账号与数据管理'],
+    ['chat', '聊天查看', '浏览已解密的聊天记录，支持搜索与按时间跳转'],
+    ['box', '导出', '把会话打包成 JSON / Markdown / HTML 等文件——最常用'],
+    ['globe', '朋友圈', '浏览与导出朋友圈'],
+    ['chart', '聊天统计', '消息量、活跃时段、高频联系人的数据概览'],
+    ['log', '日志', '每次任务的完整日志，出了问题先来这里看'],
+    ['settings', '设置', '自动同步、隐私声明、账号与数据管理'],
   ];
   body.innerHTML = `
     <h2 class="g-title">配置完成，接下来做什么？</h2>
     <p class="dim g-desc">每个页面各管一摊；日常使用集中在「聊天查看」和「导出」两页。</p>
     <div class="ob-next-grid">
       ${pages.map(([ico, name, desc]) =>
-        `<div class="ob-next-row"><span class="ob-next-ico" aria-hidden="true">${ico}</span>` +
+        `<div class="ob-next-row"><span class="ob-next-ico" aria-hidden="true">${SX.icon(ico, 15)}</span>` +
         `<div class="ob-next-txt"><b>${name}</b><span>${desc}</span></div></div>`).join('')}
     </div>
     <div class="ob-next-flow">
       <div class="ob-next-flow-title">最重要的一条动线 —— 导出</div>
-      <div class="ob-next-steps">选会话 <i>→</i> 配置格式 <i>→</i> 开始导出 <i>→</i> 完成后点「📂 打开目录」</div>
-      <p class="dim">进入主界面后会有一轮高亮导览带你认一遍入口；忘了也可以随时点侧栏的「使用导览」重看。</p>
+      <div class="ob-next-steps">选会话 <i>→</i> 配置格式 <i>→</i> 开始导出 <i>→</i> 完成后点「打开目录」</div>
+      <p class="dim">进入主界面后会有一轮高亮导览带你认一遍入口；忘了也可以随时在「设置 → 常用」中重新打开「使用导览」。</p>
     </div>
     <div class="ob-actions">
       <button class="btn btn-primary" id="ob-enter">进入主界面 →</button>
@@ -451,8 +492,15 @@ function close() {
 function teardown() {
   if (escHandler) document.removeEventListener('keydown', escHandler, true);
   escHandler = null;
+  // 运行中被关闭：先停掉 startJob 的轮询，再复位状态，避免回调写空 DOM
+  if (jobStop) {
+    try { jobStop(); } catch (e) { /* 忽略 */ }
+    jobStop = null;
+  }
   // 运行中被关闭：任务还在飞，running 必须复位，否则再次打开时 tryRun 会一直拦住
   if (state) state.running = false;
+  getDisclaimerVersion = null;
+  shownDisclaimerVersion = '';
   document.querySelector('.shell')?.removeAttribute('inert');
   if (ov) { ov.remove(); ov = null; card = null; body = null; }
 }
@@ -468,6 +516,8 @@ export function open(opts) {
     accounts: [], manualAccounts: [], wechatRunning: null,
   };
   disclaimerVersion = opts.disclaimerVersion || '';
+  localDisclaimerVersion = opts.localDisclaimerVersion || disclaimerVersion;
+  getDisclaimerVersion = typeof opts.getDisclaimerVersion === 'function' ? opts.getDisclaimerVersion : null;
   closable = !!opts.closable;
   onCloseCb = opts.onClose || null;
 
@@ -477,7 +527,7 @@ export function open(opts) {
     <div class="ob-card">
       <div class="ob-head">
         <div class="ob-steps"></div>
-        <button class="mini-btn ob-close" title="关闭向导" aria-label="关闭向导">✕</button>
+        <button class="mini-btn ob-close" title="关闭向导" aria-label="关闭向导">${SX.icon('close', 13)}</button>
       </div>
       <div class="ob-body"></div>
     </div>`;

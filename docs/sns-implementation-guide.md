@@ -146,7 +146,7 @@ sns.export_image_pool(cache, dest_dir)   # 图片池降级导出
 |---|---|
 | `docs/module-sns.md` | 模块详解（对齐其他 `module-*.md`） |
 | `docs/sns-implementation-guide.md` | 实施指南（推进用） |
-| `docs/sns-research-2026-09-29.md` | 研究记录（实验原始数据） |
+| `docs/archive/sns-research-2026-09-29.md` | 研究记录（实验原始数据） |
 
 **导出改为异步**：`POST /api/sns/export` 现在**立即返回 `{started: true}`**，
 前端轮询 `/api/job` 拿进度（与聊天导出一致）。原因：导出全量 + 媒体可能持续数分钟，
@@ -590,7 +590,7 @@ for feed in sns.iter_timeline(DB, limit=20):
 
 | 文档 | 内容 |
 |---|---|
-| `docs/sns-research-2026-09-29.md` | 完整研究记录（30 轮实验的原始数据、排除的假设、未解之谜） |
+| `docs/archive/sns-research-2026-09-29.md` | 完整研究记录（30 轮实验的原始数据、排除的假设、未解之谜） |
 | `docs/media-decryption-principles.md` | 聊天媒体的 V2 解密（与朋友圈的 ISAAC64 是**两套不同体系**） |
 | `docs/wal-support-plan.md` | WAL 支持设计（朋友圈的 WAL 影响更明显） |
 | `docs/module-media.md` | 媒体模块（本地缓存解密，可复用其 LRU + 原子写模式） |
